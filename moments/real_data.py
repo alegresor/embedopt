@@ -541,7 +541,7 @@ def fit_pose_corr(A, im, G, data, rel2, rel3, keep3, P, dev, sign3=1.0, mix=None
     rho = [(t @ n) / (np.sqrt(np.einsum("k,kle,l->e", t, Gm, t)) * nd) for n, Gm, nd in terms]
     nu = 1 + Phi @ r.x
     return dict(c2=float(rho[0].mean()), c3=float(rho[1].mean()), nu_max=float(nu.max()), nu_min=float(nu.min()),
-                uniform=(-f(np.zeros(dens.K))[0]), ok=bool(r.success), msg=str(r.message))
+                uniform=(-f(np.zeros(dens.K))[0]), ok=bool(r.success), msg=str(r.message), theta=r.x, dens=dens)
 
 
 def mixture_scan(a, G, atoms, data, halves, dev, rel2, rel3):
@@ -609,6 +609,71 @@ def bfactor_scan(a, G, atoms, data, halves, dev, rel2, rel3):
             pf = fit_pose_corr(A, im, G, data, rel2, rel3, keep3, a.pose_fit, dev)
             line += f"         {pf['c2']:+.3f} / {pf['c3']:+.3f}"
         print(line, flush=True)
+
+
+def star_directions(star):
+    """Candidate viewing directions of the deposited poses in the map frame, for the two readings of RELION's
+    A(rot, tilt, psi) = R_z(psi) R_y(tilt) R_z(rot): third row d = (cos rot sin tilt, sin rot sin tilt, cos tilt)
+    (our pose g = A^T) or third column d' = (-cos psi sin tilt, sin psi sin tilt, cos tilt) (g = A), each with +/-."""
+    import starfile
+
+    p = starfile.read(star)["particles"]
+    rot, tilt, psi = (np.deg2rad(p[c].to_numpy(float)) for c in ("rlnAngleRot", "rlnAngleTilt", "rlnAnglePsi"))
+    row = np.stack([np.cos(rot) * np.sin(tilt), np.sin(rot) * np.sin(tilt), np.cos(tilt)], 1)
+    col = np.stack([-np.cos(psi) * np.sin(tilt), np.sin(psi) * np.sin(tilt), np.cos(tilt)], 1)
+    return {"+row": row, "-row": -row, "+col": col, "-col": -col}
+
+
+def vmf_kde(d, kappa):
+    """nu(n) = 4 pi mean_j vMF(n; d_j, kappa) (mean 1 over S^2); evaluated in chunks."""
+    c = kappa / (4 * np.pi * np.sinh(kappa)) if kappa < 300 else None
+
+    def fn(n):
+        n = np.asarray(n, float)
+        flat = n.reshape(-1, 3)
+        out = np.empty(len(flat))
+        for i in range(0, len(flat), 4096):
+            dots = flat[i:i + 4096] @ d.T                                   # (b, N)
+            if c is not None:
+                out[i:i + 4096] = 4 * np.pi * c * np.exp(kappa * dots).mean(1)
+            else:                                                        # large kappa: stable form
+                out[i:i + 4096] = 2 * kappa * np.exp(kappa * (dots - 1)).mean(1)
+        return out.reshape(n.shape[:-1])
+    return fn
+
+
+def oracle_pose(a, G, models, data, halves, dev, rel2, rel3, fitted):
+    """Moments of each structure under the depositors' viewing-direction density (vMF-smoothed, not band-limited at
+    the c3 nodes; c2 alpha-Fourier truncated at U = P), for d and -d (convention check)."""
+    from moments.pose_moments import PoseMoments, collocation
+
+    V = star_directions(a.pose_star)
+    rng = np.random.default_rng(0)
+    sub = rng.choice(len(V["+row"]), min(a.pose_sub, len(V["+row"])), replace=False)
+    P = a.pose_P
+    print(f"\n   depositors' viewing density ({a.pose_star}; {len(sub)} directions, vMF kappa {a.pose_kappa:g} "
+          f"(~{np.degrees(1 / np.sqrt(a.pose_kappa)):.0f} deg), c2 alpha-band U = {P})")
+    col = collocation(400)
+    ref = [(n, pf) for n, pf in fitted if "8EY2" in n] or fitted[:1]
+    scores = {}
+    for key, d in V.items():
+        nu_c = vmf_kde(d[sub], a.pose_kappa)(col)
+        cc = [np.corrcoef(1 + pf["dens"].basis_values(col).T @ pf["theta"], nu_c)[0, 1] for _, pf in fitted]
+        scores[key] = cc[[n for n, _ in fitted].index(ref[0][0])] if ref else 0.0
+        print(f"   n = {key}: nu in [{nu_c.min():.2f}, {nu_c.max():.2f}]; corr with the fitted densities: "
+              + ", ".join(f"{n[:12]} {c:+.2f}" for (n, _), c in zip(fitted, cc)))
+    best = max(scores, key=scores.get)
+    print(f"   using n = {best} (best match to {ref[0][0] if ref else 'the first'} fitted density, {scores[best]:+.2f})")
+    fn = vmf_kde(V[best][sub], a.pose_kappa)
+    for name, at in models:
+        m0, im, A = model_moments(G, at, dev)
+        pm = PoseMoments(int(im.L), int(im.LB), int(im.nphi), len(G.kappa), np.asarray(G.shells3), int(G.Q3),
+                         P=P, dtype=np.complex64, backend="torch", device=dev)
+        nf, nn = pm.of_function(fn)
+        m = pm.moments(torch.as_tensor(A, dtype=torch.complex64, device=dev), nf, nn, third=True)
+        m = {k: (v.detach().cpu().numpy().astype(np.complex128) if torch.is_tensor(v) else v) for k, v in m.items()}
+        r2, _, _, r3, _ = correlations(data, halves, m, G, a.dmin)
+        print(f"      {name[:32]:<32} c2 {r2[rel2].mean():+.3f}   c3 {r3[rel3].mean():+.3f}", flush=True)
 
 
 def compare_biasfree(name, data, halves, m, G, dmin, rows):
@@ -724,6 +789,8 @@ def cmd_compare(a):
             mixture_scan(a, G, atoms, data, halves, dev, rel2, rel3)
         if a.bfactor_cif:
             bfactor_scan(a, G, atoms, data, halves, dev, rel2, rel3)
+        if a.pose_star:
+            oracle_pose(a, G, models, data, halves, dev, rel2, rel3, pose_rows)
         if pose_rows:
             print(f"\n   with a fitted viewing density (P = {a.pose_fit}; reproduced entries): structure: c2 uniform -> fitted, "
                   f"c3 uniform -> fitted")
@@ -895,6 +962,10 @@ def main():
     c.add_argument("--min-repro", type=float, default=0.5, help="half-vs-half correlation for an entry to count as reproduced")
     c.add_argument("--pose-fit", type=int, default=0, help="also fit a viewing density (even SH degree P, e.g. 4) per structure")
     c.add_argument("--pose-odd", action="store_true", help="viewing density with odd degrees too (nu(n) != nu(-n))")
+    c.add_argument("--pose-star", default=None, help="diagnostic: the depositors' viewing density from this STAR file")
+    c.add_argument("--pose-kappa", type=float, default=50.0, help="vMF smoothing concentration (50 ~ 8 deg)")
+    c.add_argument("--pose-sub", type=int, default=20000, help="directions subsampled for the density")
+    c.add_argument("--pose-P", type=int, default=16, help="alpha-Fourier band of nu for c2 (c3 uses nu at its nodes)")
     c.add_argument("--alpha-from", default=None, help="unmasked .npz of the same particles (needed for masked data)")
     c.add_argument("--eval-half", type=int, choices=(0, 1), default=None, help="score against one half only")
     c.add_argument("--mix-with", default=None, help="structure mixed with x* (e.g. the monomer decoy)")
