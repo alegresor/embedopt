@@ -18,11 +18,13 @@ import gemmi
 import numpy as np
 
 ID = sys.argv[1]
+KEEP_LIG = "--keep-ligands" in sys.argv[2:]   # keep cofactors (non-polymer, non-water) in x* and add them to the JSON
 B = Path("examples/synthetic_map_benchmark").resolve()
 PAD = 10.0
 
 st = gemmi.read_structure(str(Path("targets") / ID / f"{ID}.cif"))
-st.setup_entities(); st.remove_hydrogens(); st.remove_alternative_conformations(); st.remove_ligands_and_waters()
+st.setup_entities(); st.remove_hydrogens(); st.remove_alternative_conformations()
+st.remove_waters() if KEEP_LIG else st.remove_ligands_and_waters()
 st.remove_empty_chains()
 model = st[0]
 
@@ -64,12 +66,18 @@ if left: sys.exit(f"polymer chains {left} not assigned to any entity")
 # Trim to the common range, reorder chains by entity, uniform B, center in the P1 box.
 order = [c for g in groups for c in g["chains"]]
 rng = {c: (g["lo"], g["hi"]) for g in groups for c in g["chains"]}
+is_lig = lambda r: r.entity_type == gemmi.EntityType.NonPolymer
 for ch in model:
     for i in reversed(range(len(ch))):
-        if ch[i].label_seq is None or not rng[ch.name][0] <= ch[i].label_seq <= rng[ch.name][1]: del ch[i]
-for name in [ch.name for ch in model if ch.name not in order]: model.remove_chain(name)
+        if KEEP_LIG and is_lig(ch[i]):
+            continue
+        if ch.name not in rng or ch[i].label_seq is None or not rng[ch.name][0] <= ch[i].label_seq <= rng[ch.name][1]:
+            del ch[i]
+ligs = [(ch.name, r.name) for ch in model for r in ch if is_lig(r)] if KEEP_LIG else []
+for name in [ch.name for ch in model if ch.name not in order and not len(ch)]: model.remove_chain(name)
 new = gemmi.Model("1")
 for c in order: new.add_chain(model[c])
+for c in [ch.name for ch in model if ch.name not in order]: new.add_chain(model[c])     # ligand-only chains
 st.add_model(new); del st[0]
 st.renumber_models()
 
@@ -87,7 +95,14 @@ print(f"x*: {len(order)} chains {order}, {sum(len(ch) for ch in st[0])} residues
 
 # Minimal JSON (MSA input) and benchmark config (copy of an existing one with this target's sequences/paths).
 chains = [{"proteinChain": {"sequence": g["seq"], "count": len(g["chains"])}} for g in groups]
-json.dump([{"name": f"{ID}_minimal", "sequences": chains}],
+if ligs:
+    from collections import Counter
+    cnt = Counter(n for _, n in ligs)
+    print("ligands kept: " + ", ".join(f"{n} x{c}" for n, c in cnt.items()))
+    lig_entries = [{"ligand": {"ligand": f"CCD_{n}", "count": c}} for n, c in cnt.items()]
+else:
+    lig_entries = []
+json.dump([{"name": f"{ID}_minimal", "sequences": chains + lig_entries}],
           open(B / "json_minimal" / f"{ID}_minimal.json", "w"), indent=2)
 cfg = json.load(open(B / "stage3a_cfgs" / "8AHU_A_benchmark.json"))[0]
 cfg["name"] = f"{ID}_embedopt_0.1_5A"
@@ -109,7 +124,7 @@ for k, c in enumerate(chains):
         print(f"sequence {k} ({len(c['proteinChain']['sequence'])} aa): MSA {d.relative_to(B)}")
     else:
         missing.append(k)
-cfg["sequences"] = chains
+cfg["sequences"] = chains + lig_entries
 cfg["reward"]["params"].update(ref_pdb_path=str(B / "pdb_clean" / f"{ID}.pdb"),
                                ref_map_path=str(B / "synthetic_maps" / "5.0A" / f"{ID}.map"))
 json.dump([cfg], open(B / "stage3a_cfgs" / f"{ID}_benchmark.json", "w"), indent=2)

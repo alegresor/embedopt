@@ -93,12 +93,15 @@ def batches(root, idx, fn, rows, batch):
     order = rows[np.argsort(fn[rows], kind="stable")]
     uniq, start = np.unique(fn[order], return_index=True)
     buf_r, buf_x = [], []
-    for f, r in zip(uniq, np.split(order, start[1:])):
+    for f, rf in zip(uniq, np.split(order, start[1:])):
+        rf = rf[np.argsort(idx[rf], kind="stable")]                # sequential reads within a file
         with mrcfile.mmap(os.path.join(root, *f.split("/")[k:]), mode="r", permissive=True) as m:
             data = m.data if m.data.ndim == 3 else m.data[None]
-            buf_r.append(r); buf_x.append(np.asarray(data[idx[r]], np.float64))
-        if sum(len(x) for x in buf_r) >= batch:
-            yield np.concatenate(buf_r), np.concatenate(buf_x); buf_r, buf_x = [], []
+            for i in range(0, len(rf), batch):                     # one large stack: never load it whole
+                r = rf[i:i + batch]
+                buf_r.append(r); buf_x.append(np.asarray(data[idx[r]], np.float64))
+                if sum(len(x) for x in buf_r) >= batch:
+                    yield np.concatenate(buf_r), np.concatenate(buf_x); buf_r, buf_x = [], []
     if buf_r:
         yield np.concatenate(buf_r), np.concatenate(buf_x)
 
