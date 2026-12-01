@@ -778,6 +778,9 @@ def cmd_compare(a):
         print(f"   entries reproduced by the data (half-vs-half corr > {a.min_repro}): c2 {int(rel2.sum())} of "
               f"{int(pairs.sum())} pairs, c3 {int(rel3.sum())} of {rel3.size} triples; "
               f"median half-vs-half corr c2 {np.median(h2[pairs]):.3f}, c3 {np.median(h3):.3f}")
+        ceil = lambda h: np.sqrt(np.clip(2 * h / (1 + h), 0, 1))          # Spearman-Brown: full-data reliability
+        print(f"   noise ceiling of the correlation (mean sqrt(2h/(1+h)) over the reproduced entries): "
+              f"c2 {ceil(h2[rel2]).mean():.3f}, c3 {ceil(h3[rel3]).mean():.3f}")
         print("   structure                        c2 mean corr (reproduced / all)   c3 mean corr (reproduced / all)")
         for name, r2, _, _, r3, _ in cors:
             print(f"   {name[:32]:<32} {r2[rel2].mean() if rel2.any() else np.nan:>+8.3f} / {r2[pairs].mean():+.3f}"
