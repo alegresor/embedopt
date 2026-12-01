@@ -19,6 +19,8 @@ import numpy as np
 
 ID = sys.argv[1]
 KEEP_LIG = "--keep-ligands" in sys.argv[2:]   # keep cofactors (non-polymer, non-water) in x* and add them to the JSON
+GAPS = "--allow-gaps" in sys.argv[2:]          # keep internal unmodeled loops (x* lacks them; Protenix gets the full range)
+gaps_seen = []
 B = Path("examples/synthetic_map_benchmark").resolve()
 PAD = 10.0
 
@@ -54,7 +56,9 @@ for e in ents:
     for (lo, hi), cs in byrange.items():
         for c in cs:
             gap = sorted(set(range(lo, hi + 1)) - set(seqs[c]))
-            if gap: sys.exit(f"entity {e.name} chain {c}: unmodeled residues {gap} inside {lo}-{hi}")
+            if gap and not GAPS: sys.exit(f"entity {e.name} chain {c}: unmodeled residues {gap} inside {lo}-{hi} "
+                                          f"(rerun with --allow-gaps to keep them unmodeled)")
+            if gap: gaps_seen.append((c, gap))
         if "X" in full[lo - 1:hi]: sys.exit(f"entity {e.name}: non-standard residue in modeled range: {full[lo - 1:hi]}")
         groups.append(dict(entity=e.name, chains=cs, lo=lo, hi=hi, seq=full[lo - 1:hi], full=full))
         print(f"entity {e.name}: chains {cs}, modeled {lo}-{hi} of {len(full)} "
@@ -129,5 +133,9 @@ cfg["reward"]["params"].update(ref_pdb_path=str(B / "pdb_clean" / f"{ID}.pdb"),
                                ref_map_path=str(B / "synthetic_maps" / "5.0A" / f"{ID}.map"))
 json.dump([cfg], open(B / "stage3a_cfgs" / f"{ID}_benchmark.json", "w"), indent=2)
 print(f"wrote {ID}_minimal.json and {ID}_benchmark.json; tokens = {sum(len(g['seq']) * len(g['chains']) for g in groups)}")
+if gaps_seen:
+    print("WARNING internal gaps kept (x* lacks these residues, the Protenix sequence includes them): "
+          + "; ".join(f"chain {c}: {g[0]}-{g[-1]} ({len(g)})" for c, g in gaps_seen)
+          + ". moments/stack/compare are fine; the reward's match_atoms (residue order) is not, before guidance.")
 if missing: print(f"no MSA whose query matches sequence(s) {missing}: run `protenix msa` (or check "
                   f"{B.name}/msa/{ID}_minimal/msa/*/non_pairing.a3m) and rerun this script")
