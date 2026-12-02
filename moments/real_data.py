@@ -182,7 +182,7 @@ class Extra:
             self.T[h] += torch.einsum("ba,bd,bc->adc", Xs, Hc, Hc)
 
 
-def estimate(acc, ex, G, Sig, P, halves=(0, 1), alpha=None):
+def estimate(acc, ex, G, Sig, P, halves=(0, 1), alpha=None, B2x=None):
     """Moments from the sums of the given halves (Sig: (L+1, NK, NK) q = 0..L; P: (2 Q3 + 1, S, S) q = -Q3..Q3).
     alpha (NK,): per-shell noise calibration, Sig(k1,k2) and P(b,c) scaled by sqrt(alpha alpha)."""
     h = list(halves)
@@ -194,7 +194,7 @@ def estimate(acc, ex, G, Sig, P, halves=(0, 1), alpha=None):
         Sig, P = Sig * r[None], P * r[np.ix_(G.shells3, G.shells3)][None]
     Sig, P = torch.as_tensor(Sig, device=dev), torch.as_tensor(P, device=dev)
     a = s1 / d1
-    c2 = (s2 - Sig * w2[None]) / d2[None]
+    c2 = (s2 - Sig * w2[None] - (0 if B2x is None else torch.as_tensor(B2x, device=dev)[None])) / d2[None]
     Q3, qs = G.Q3, np.arange(-G.Q3, G.Q3 + 1)
     bias = torch.zeros_like(s3)
     bias[Q3] += torch.einsum("abc,qbc->qabc", T, P)                       # q1 = 0: T(a;b,c) P_q2(b,c)
@@ -344,7 +344,7 @@ class _Sums:
         self.dev = dev
 
 
-def recalibrate(D, G, atoms, dev, margin, alpha_from=None):
+def recalibrate(D, G, atoms, dev, margin, alpha_from=None, emp=False):
     """Per-shell noise scale alpha_k from in-plane orders beyond the particle's bandlimit, q > 2 pi k r_p + margin,
     where the raw sums S2_q(k,k) are noise only; then re-estimate with Sig, P scaled by sqrt(alpha alpha)."""
     X = np.asarray(atoms.coord, float)
@@ -376,7 +376,32 @@ def recalibrate(D, G, atoms, dev, margin, alpha_from=None):
     if np.isnan(alpha).any():                                                  # shells without free orders: neighbour
         good = ~np.isnan(alpha)
         alpha = np.interp(np.arange(len(K)), np.flatnonzero(good), alpha[good])
-    est = lambda h: estimate(acc, ex, G, D["Sig"], D["P"], h, alpha)
+    if not emp:
+        est = lambda h: estimate(acc, ex, G, D["Sig"], D["P"], h, alpha)
+        return est((0, 1)), [est((0,)), est((1,))]
+    # empirical correction of the whole c2 noise term: delta_ij = mean over q beyond both shells' band limits of
+    # (raw sum - calibrated model bias), per half
+    qsk = np.array([int(np.ceil(2 * np.pi * K[k] * rp)) + margin for k in range(len(K))])
+    r = np.sqrt(np.outer(alpha, alpha))
+
+    def delta(h):
+        S2h = D["sum_s2"][list(h)].sum(0)
+        B2h = D["Sig"] * r[None] * D["sum_w2"][list(h)].sum(0)[None]
+        dl = np.zeros(S2h.shape[1:], complex)
+        for i in range(len(K)):
+            for j in range(len(K)):
+                free = qv > max(qsk[i], qsk[j])
+                if free.sum() >= 3:
+                    dl[i, j] = (S2h[free, i, j] - B2h[free, i, j]).mean()
+        return dl, B2h
+
+    dl, B2f = delta((0, 1))
+    diag = np.sqrt(np.abs(np.einsum("qkk->k", B2f) / B2f.shape[0]))
+    rel = np.abs(dl) / np.outer(diag, diag)
+    NK = len(K)
+    print("   empirical c2 noise correction |delta| / noise, mean over pairs at separation d = 1..4: "
+          + ", ".join(f"{np.mean([rel[i, i + d] for i in range(NK - d)]):.1e}" for d in range(1, 5)))
+    est = lambda h: estimate(acc, ex, G, D["Sig"], D["P"], h, alpha, delta(h)[0])
     return est((0, 1)), [est((0,)), est((1,))]
 
 
@@ -780,7 +805,7 @@ def cmd_compare(a):
     halves = [{k: D[f"h{i}_{k}"] for k in ("a", "c2", "c3")} for i in (0, 1)]
     if "sum_s2" in D and not a.no_calib:
         af = alpha_of(a.alpha_from, G, atoms, dev, a.rp_margin) if a.alpha_from else None
-        data, halves = recalibrate(D, G, atoms, dev, a.rp_margin, af)
+        data, halves = recalibrate(D, G, atoms, dev, a.rp_margin, af, a.emp_noise)
     if a.eval_half is not None:
         data = halves[a.eval_half]
         print(f"   evaluating against half {a.eval_half} only ({int(D['n_images']) // 2} particles)")
@@ -892,7 +917,7 @@ def cmd_export(a):
     atoms = load_xstar(a.system)
     G = PolarGrid(atoms, int(D["L_img"]), float(D["pixel"]), nb3=int(D["nb3"]), Q3=int(D["Q3"]))
     af = alpha_of(a.alpha_from, G, atoms, dev, a.rp_margin) if a.alpha_from else None
-    data, halves = recalibrate(D, G, atoms, dev, a.rp_margin, af)
+    data, halves = recalibrate(D, G, atoms, dev, a.rp_margin, af, a.emp_noise)
     if a.use_half is not None:
         data = halves[a.use_half]
     M2b, _ = biasfree_masks(G, a.dmin)
@@ -1004,6 +1029,8 @@ def main():
     c.add_argument("--model", nargs="*", default=[]); c.add_argument("--fit-from", type=int, default=0,
                                                                      help="first shell index used in the (s, dB) fit")
     c.add_argument("--no-calib", action="store_true", help="use the corner noise estimate as is")
+    c.add_argument("--emp-noise", action="store_true",
+                   help="correct the whole c2 noise term (all shell pairs) from the signal-free orders (unmasked data)")
     c.add_argument("--diag", dest="biasfree", action="store_false", help="old comparison incl. noise-biased entries")
     c.add_argument("--dmin", type=int, default=2, help="minimum shell separation of the c2 entries used")
     c.add_argument("--min-repro", type=float, default=0.5, help="half-vs-half correlation for an entry to count as reproduced")
@@ -1026,6 +1053,7 @@ def main():
     x.add_argument("--data", required=True); x.add_argument("--system", required=True)
     x.add_argument("--dmin", type=int, default=2); x.add_argument("--min-repro", type=float, default=0.5)
     x.add_argument("--rp-margin", type=int, default=6); x.add_argument("--sign3", type=float, default=1.0)
+    x.add_argument("--emp-noise", action="store_true", help="empirical c2 noise correction (unmasked data)")
     x.add_argument("--out", default=None)
     x.add_argument("--alpha-from", default=None, help="unmasked .npz of the same particles (needed for masked data)")
     x.add_argument("--use-half", type=int, choices=(0, 1), default=None, help="moments of one half only (cross-validation)")
