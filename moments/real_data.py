@@ -794,7 +794,7 @@ def cmd_compare(a):
         rows, cors, pose_rows = [], [], []
         for name, at in models:
             m, im, A_ = map_moments(G, at, dev) if isinstance(at, str) else model_moments(G, at, dev)
-            m = {k: v.detach().cpu().numpy() for k, v in m.items() if k in ("a", "c2", "c3")}
+            m = {k: (v.detach().cpu().numpy() if torch.is_tensor(v) else v) for k, v in m.items() if k in ("a", "c2", "c3")}
             if name == "x*":
                 dn, e = compare_biasfree(name, data, halves, m, G, a.dmin, rows)
                 out = a.data.replace(".npz", f"_norm_{a.system}_biasfree.npz")
