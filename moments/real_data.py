@@ -718,6 +718,51 @@ def losses(ref, test, dev):
     return dict(m12=float(lo.m12(t, "plain")), m3=float(lo.m3(t, "block")))
 
 
+def is_map(path):
+    return str(path).lower().endswith((".map", ".mrc", ".map.gz", ".mrc.gz"))
+
+
+def map_moments(G, path, dev, mask_r=None, soft=10.0):
+    """Model moments of a 3D map instead of atoms: F(kappa omega) at the S^2 nodes of each shell by a type-2 NUFFT
+    of the map (re-centred on its centre of mass, inside a soft spherical mask), then the same SH projection as
+    image_checks.coefficients64. A per-shell scale (sharpening, B-factor) does not matter for the correlations."""
+    import gzip, io, finufft, mrcfile
+    from moments import image_checks as ic
+    from moments.image_moments import ImageMoments
+
+    if str(path).endswith(".gz"):
+        with gzip.open(path, "rb") as f:
+            m = mrcfile.MrcInterpreter(io.BytesIO(f.read()), permissive=True)
+    else:
+        m = mrcfile.open(path, permissive=True)
+    p = float(m.voxel_size.x)
+    V = np.asarray(m.data, np.float64).transpose(2, 1, 0).copy()                 # [z,y,x] -> [x,y,z]
+    N = np.array(V.shape)
+    grids = [np.arange(n) - n // 2 for n in N]
+    X = np.stack(np.meshgrid(*grids, indexing="ij"), -1) * p                       # voxel coordinates (A)
+    pos = np.clip(V, 0, None)
+    thr = np.percentile(V[V > 0], 90) if (V > 0).any() else 0
+    wcom = np.where(V > thr, V, 0)
+    com = (X * wcom[..., None]).sum((0, 1, 2)) / wcom.sum()
+    r = np.linalg.norm(X - com, axis=-1)
+    R = mask_r or 1.1 * G.r_max / 1.2 + 10
+    w = np.where(r < R, 1.0, np.where(r < R + soft, 0.5 * (1 + np.cos(np.pi * (r - R) / soft)), 0.0))
+    Vm = (V * w).astype(np.complex128)
+    omega, WYc = ic.s2_quadrature64(G.L)
+    F = []
+    for k in G.kappa:
+        xi = k * omega                                                             # (nodes, 3), 1/A
+        pts = [2 * np.pi * xi[:, i] * p for i in range(3)]                         # radians per voxel
+        Fk = finufft.nufft3d2(*pts, Vm, isign=-1, modeord=0)                       # sum_n V_n e^{-i pts.n}, n centred
+        F.append(Fk * np.exp(2j * np.pi * xi @ com))                               # re-centre on the centre of mass
+    A = np.stack(F) @ WYc
+    im = ImageMoments(G.kappa, G.r_max, L=G.L, nb3=G.nb3, Q3=G.Q3, dev=dev, dtype=torch.float64)
+    mm = im.moments(torch.as_tensor(A, dtype=torch.complex128, device=dev))
+    print(f"   map {os.path.basename(path)}: {tuple(N)} x {p:.3f} A, centre of mass offset "
+          f"{np.round(com, 1).tolist()} A, mask radius {R:.0f} A (+{soft:.0f} soft)")
+    return {k: v.detach().cpu().numpy() for k, v in mm.items() if k in ("a", "c2", "c3")}, im, A
+
+
 def structure_atoms(path):
     import biotite.structure.io as bio
 
@@ -743,7 +788,7 @@ def cmd_compare(a):
     if a.eval_half is not None:
         data = halves[a.eval_half]
         print(f"   evaluating against half {a.eval_half} only ({int(D['n_images']) // 2} particles)")
-    models = [("x*", atoms)] + [(os.path.basename(p), structure_atoms(p)) for p in a.model]
+    models = [("x*", atoms)] + [(os.path.basename(p), p if is_map(p) else structure_atoms(p)) for p in a.model]
     if "Sig" in D:
         Sg = np.abs(D["Sig"]).max(0)
         cor = Sg / np.sqrt(np.outer(np.diag(Sg), np.diag(Sg)))
@@ -752,7 +797,7 @@ def cmd_compare(a):
     if a.biasfree:
         rows, cors, pose_rows = [], [], []
         for name, at in models:
-            m, im, A_ = model_moments(G, at, dev)
+            m, im, A_ = map_moments(G, at, dev) if isinstance(at, str) else model_moments(G, at, dev)
             m = {k: v.detach().cpu().numpy() for k, v in m.items() if k in ("a", "c2", "c3")}
             if name == "x*":
                 dn, e = compare_biasfree(name, data, halves, m, G, a.dmin, rows)
