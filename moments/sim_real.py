@@ -42,6 +42,14 @@ def main():
     ap.add_argument("--out", required=True)
     ap.add_argument("--batch", type=int, default=256)
     ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--poses-from-star", action="store_true",
+                    help="each particle's Euler angles (rot, tilt, psi) from the real particle whose CTF it copies "
+                         "(a realistic anisotropic density; the frame convention does not matter for this test)")
+    ap.add_argument("--ensemble", type=float, default=0.0, metavar="SIGMA_DEG",
+                    help="rigid-body flexibility: chains --move rotated about their centroid by N(0, SIGMA) degrees "
+                         "about a random axis, one of --nconf conformers per particle")
+    ap.add_argument("--move", nargs="+", default=["B"])
+    ap.add_argument("--nconf", type=int, default=8)
     a = ap.parse_args()
     import mrcfile
     from aspire.source import Simulation
@@ -61,11 +69,59 @@ def main():
     q = atoms.coord.astype(np.float64)
     q -= q.mean(0)
     t0 = time.time()
-    vol = potential_volume(q, atoms.element, Ls, p, dev=dev)
+    # conformers: x* itself, or nconf rigid-body perturbations of the chains in --move
+    confs = []
+    if a.ensemble > 0:
+        mv = np.isin(atoms.chain_id, a.move)
+        c = q[mv].mean(0)
+        crng = np.random.default_rng(a.seed + 31)
+        for k in range(a.nconf):
+            u = crng.standard_normal(3); u /= np.linalg.norm(u)
+            th = np.deg2rad(crng.normal(0, a.ensemble))
+            K = np.array([[0, -u[2], u[1]], [u[2], 0, -u[0]], [-u[1], u[0], 0]])
+            R = np.eye(3) + np.sin(th) * K + (1 - np.cos(th)) * K @ K
+            qk = q.copy(); qk[mv] = (q[mv] - c) @ R.T + c
+            confs.append((qk, np.degrees(th)))
+        print(f"ensemble: chains {a.move} ({mv.sum()} atoms) rotated by "
+              + ", ".join(f"{t:+.1f}" for _, t in confs) + " deg (one conformer per particle, uniformly)")
+    else:
+        confs = [(q, 0.0)]
+    state = np.random.default_rng(a.seed + 53).integers(0, len(confs), a.n)
+    angles = None
+    if a.poses_from_star:
+        import starfile
+
+        pp = starfile.read(a.star)["particles"]
+        angles = np.deg2rad(np.stack([pp[c].to_numpy(float) for c in ("rlnAngleRot", "rlnAngleTilt", "rlnAnglePsi")],
+                                     1))[pick]
+        print("poses: Euler angles of the real particles (ZYZ, radians as given)")
+
+    # one ASPIRE Simulation per conformer, over the particles assigned to it (images written in particle order)
+    sims = []
+    for k, (qk, th) in enumerate(confs):
+        idx = np.flatnonzero(state == k)
+        if not len(idx):
+            continue
+        vol = potential_volume(qk, atoms.element, Ls, p, dev=dev)
+        kw = dict(L=Ls, n=len(idx), vols=Volume(vol, pixel_size=p), offsets=np.zeros((len(idx), 2), np.float32),
+                  amplitudes=np.ones(len(idx), np.float32), seed=a.seed + 101 * k, pixel_size=p)
+        if angles is not None:
+            kw["angles"] = angles[idx].astype(np.float32)
+        sims.append((idx, Simulation(**kw)))
     print(f"{a.system}: {len(q)} atoms, radius {np.linalg.norm(q, axis=1).max():.0f} A; volume {Ls}^3 x {p} A "
-          f"(real box {L}); {time.time() - t0:.0f} s", flush=True)
-    sim = Simulation(L=Ls, n=a.n, vols=Volume(vol, pixel_size=p), offsets=np.zeros((a.n, 2), np.float32),
-                     amplitudes=np.ones(a.n, np.float32), seed=a.seed, pixel_size=p)
+          f"(real box {L}), {len(sims)} conformer(s); {time.time() - t0:.0f} s", flush=True)
+    order = np.concatenate([idx for idx, _ in sims])                     # particle index of each simulated image
+
+    def clean(i, j):
+        """Clean images of particles order[i:j] (contiguous within one conformer's block)."""
+        out_, cur = [], i
+        for s_, (idx, sim) in enumerate(sims):
+            lo = sum(len(x) for x, _ in sims[:s_]); hi = lo + len(idx)
+            if hi <= cur or lo >= j:
+                continue
+            a0, a1 = max(cur, lo) - lo, min(j, hi) - lo
+            out_.append(sim.clean_images[a0:a1].asnumpy().copy())
+        return np.concatenate(out_)
 
     path = os.path.join(a.out, "particles.mrcs")
     out = mrcfile.new_mmap(path, shape=(a.n, L, L), mrc_mode=2, overwrite=True)
@@ -75,8 +131,9 @@ def main():
     t0 = time.time()
     for i in range(0, a.n, a.batch):
         j = min(i + a.batch, a.n)
-        img = torch.as_tensor(sim.clean_images[i:j].asnumpy(), dtype=torch.float64, device=dev)   # (b, Ls, Ls)
-        H = ctf2d(Ls, p, dfU[i:j], dfV[i:j], ang[i:j], kv, cs, Q, dev)
+        img = torch.as_tensor(clean(i, j), dtype=torch.float64, device=dev)            # (b, Ls, Ls)
+        o = order[i:j]
+        H = ctf2d(Ls, p, dfU[o], dfV[o], ang[o], kv, cs, Q, dev)
         img = torch.fft.ifft2(torch.fft.fft2(img) * H).real[:, c0:c0 + L, c0:c0 + L]
         if noise_sd is None:                                            # fixed from the first batch
             noise_sd = float(img.std() / np.sqrt(a.snr))
@@ -95,9 +152,10 @@ def main():
                                rlnSphericalAberration=[cs], rlnAmplitudeContrast=[Q], rlnImagePixelSize=[p],
                                rlnImageSize=[L], rlnImageDimensionality=[2]))
     parts = pd.DataFrame(dict(rlnImageName=[f"{k + 1:06d}@particles.mrcs" for k in range(a.n)],
-                              rlnMicrographName="sim", rlnOpticsGroup=1, rlnDefocusU=dfU, rlnDefocusV=dfV,
-                              rlnDefocusAngle=ang, rlnPhaseShift=0.0, rlnCtfBfactor=0.0, rlnCtfScalefactor=1.0,
-                              rlnOriginXAngst=0.0, rlnOriginYAngst=0.0))
+                              rlnMicrographName="sim", rlnOpticsGroup=1, rlnDefocusU=dfU[order],
+                              rlnDefocusV=dfV[order], rlnDefocusAngle=ang[order], rlnPhaseShift=0.0,
+                              rlnCtfBfactor=0.0, rlnCtfScalefactor=1.0, rlnOriginXAngst=0.0, rlnOriginYAngst=0.0,
+                              simConformer=state[order]))
     starfile.write({"optics": optics, "particles": parts}, os.path.join(a.out, "particles.star"), overwrite=True)
     print(f"wrote {path} and particles.star ({a.n} images, noise sd {noise_sd:.4g}, per-pixel SNR {a.snr}; "
           f"{(time.time() - t0) / 60:.1f} min)")
