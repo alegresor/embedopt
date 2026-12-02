@@ -50,6 +50,9 @@ def main():
                          "about a random axis, one of --nconf conformers per particle")
     ap.add_argument("--move", nargs="+", default=["B"])
     ap.add_argument("--nconf", type=int, default=8)
+    ap.add_argument("--shift", type=float, default=0.0, metavar="SIGMA_A",
+                    help="residual centering error: Gaussian in-plane shifts of SIGMA A per axis, NOT written to the "
+                         "STAR file (origins stay 0), so the estimator does not know them")
     a = ap.parse_args()
     import mrcfile
     from aspire.source import Simulation
@@ -96,6 +99,10 @@ def main():
                                      1))[pick]
         print("poses: Euler angles of the real particles (ZYZ, radians as given)")
 
+    offsets = (np.random.default_rng(a.seed + 211).standard_normal((a.n, 2)) * a.shift / p).astype(np.float32)
+    if a.shift:
+        print(f"residual shifts: N(0, {a.shift} A) per axis (rms {np.sqrt((offsets ** 2).sum(1).mean()) * p:.2f} A "
+              f"radial), unknown to the estimator")
     # one ASPIRE Simulation per conformer, over the particles assigned to it (images written in particle order)
     sims = []
     for k, (qk, th) in enumerate(confs):
@@ -103,7 +110,7 @@ def main():
         if not len(idx):
             continue
         vol = potential_volume(qk, atoms.element, Ls, p, dev=dev)
-        kw = dict(L=Ls, n=len(idx), vols=Volume(vol, pixel_size=p), offsets=np.zeros((len(idx), 2), np.float32),
+        kw = dict(L=Ls, n=len(idx), vols=Volume(vol, pixel_size=p), offsets=offsets[idx],
                   amplitudes=np.ones(len(idx), np.float32), seed=a.seed + 101 * k, pixel_size=p)
         if angles is not None:
             kw["angles"] = angles[idx].astype(np.float32)
