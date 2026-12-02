@@ -118,8 +118,9 @@ if a.pred:
         cx, cp = list(dict.fromkeys(xc.chain_id))[:2], list(dict.fromkeys(pc.chain_id))[:2]
         sel_x, sel_p = [], []
         for a_, b_ in zip(cx, cp):
-            ix = {int(r): i for i, (c, r) in enumerate(zip(xc.chain_id, xc.res_id)) if c == a_}
-            ip = {int(r): i for i, (c, r) in enumerate(zip(pc.chain_id, pc.res_id)) if c == b_}
+            rx0 = int(xc.res_id[xc.chain_id == a_].min()); rp0 = int(pc.res_id[pc.chain_id == b_].min())
+            ix = {int(r) - rx0: i for i, (c, r) in enumerate(zip(xc.chain_id, xc.res_id)) if c == a_}   # offsets from
+            ip = {int(r) - rp0: i for i, (c, r) in enumerate(zip(pc.chain_id, pc.res_id)) if c == b_}   # the first residue
             common = sorted(set(ix) & set(ip))
             sel_x += [ix[r] for r in common]; sel_p += [ip[r] for r in common]
         if len(sel_x) < 10:
@@ -127,7 +128,7 @@ if a.pred:
         else:
             X1, P1 = xc[np.array(sel_x)], pc[np.array(sel_p)]
             fit = fitted(X1, P1)
-            print(f"  prediction vs x* on {len(sel_x)} CA matched by residue number in chains {cp} / {cx}: "
+            print(f"  prediction vs x* on {len(sel_x)} CA matched by residue offset within chains {cp} / {cx}: "
                   f"RMSD after superposition {bs.rmsd(X1, fit):.2f} A")
             for a_, b_ in zip(cx, cp):
                 mx = X1.chain_id == a_
