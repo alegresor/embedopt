@@ -726,15 +726,11 @@ def map_moments(G, path, dev, mask_r=None, soft=10.0):
     """Model moments of a 3D map instead of atoms: F(kappa omega) at the S^2 nodes of each shell by a type-2 NUFFT
     of the map (re-centred on its centre of mass, inside a soft spherical mask), then the same SH projection as
     image_checks.coefficients64. A per-shell scale (sharpening, B-factor) does not matter for the correlations."""
-    import gzip, io, finufft, mrcfile
+    import finufft, mrcfile
     from moments import image_checks as ic
     from moments.image_moments import ImageMoments
 
-    if str(path).endswith(".gz"):
-        with gzip.open(path, "rb") as f:
-            m = mrcfile.MrcInterpreter(io.BytesIO(f.read()), permissive=True)
-    else:
-        m = mrcfile.open(path, permissive=True)
+    m = mrcfile.open(path, permissive=True)                                      # reads .gz transparently
     p = float(m.voxel_size.x)
     V = np.asarray(m.data, np.float64).transpose(2, 1, 0).copy()                 # [z,y,x] -> [x,y,z]
     N = np.array(V.shape)
