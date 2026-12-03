@@ -5,6 +5,8 @@
 #   e.g. bash process_candidate.sh 13358 9I8V data/particles/EMD-52744_particlestack.star \
 #                                  data/particles/EMD-52744_particlestack.mrcs 4 ebi
 #   (WGET_OPTS=--no-check-certificate if the server's certificate cannot be verified)
+# MOMENTS_ONLY=1: steps 1-4 (model, download, moments, delete raw), e.g. on a machine with a fast connection;
+# PRIOR_ONLY=1: steps 1 and 5 (model, MSA, unguided seeds), e.g. on the GPU machine after copying out/real/<E>_*.npz
 # Keeps out/real/<EMPIAR>_*.npz (~1-2 GB) and the prior screen; the raw stack (often 50-700 GB) is removed.
 set -euo pipefail
 E=$1; ID=$2; STARREL=$3; STACKREL=$4; GPU=${5:-3}; SRC=${6:-ebi}; WGET_OPTS=${WGET_OPTS:-}
@@ -18,6 +20,7 @@ python make_target.py $ID --keep-ligands --allow-gaps | tail -4
 RP=$(python -c "import numpy as np,biotite.structure.io as b; import biotite.structure as bs; x=b.load_structure('$B/pdb_clean/$ID.pdb'); x=x[0] if isinstance(x,bs.AtomArrayStack) else x; c=x.coord; print(int(np.ceil(np.linalg.norm(c-c.mean(0),axis=1).max())))")
 R0=$((RP + 5)); R1=$((RP + 25)); echo "particle radius $RP A -> mask $R0-$R1 A"
 
+if [ "${PRIOR_ONLY:-0}" != 1 ]; then
 # 2. particles: STAR first (small), then the stack (single .mrcs file or a directory of them); resumable, retried
 if [ "$SRC" = ebi ]; then
   URL=https://ftp.ebi.ac.uk/empiar/world_availability/$E
@@ -48,6 +51,8 @@ python -m moments.real_data export --data out/real/${E}_origins_mask.npz --alpha
 for f in out/real/${E}_origins.npz out/real/${E}_origins_mask.npz out/real/${E}_origins_mask_corr.npz \
          out/real/${E}_origins_mask_corr_h0.npz; do [ -s $f ] || { echo "missing $f: raw data kept"; exit 1; }; done
 rm -rf $RAW; echo "deleted $RAW"
+fi
+[ "${MOMENTS_ONLY:-0}" = 1 ] && { echo "moments done: copy out/real/${E}_*.npz to the GPU machine, then PRIOR_ONLY=1"; exit 0; }
 
 # 5. prior screen: MSA (capped), 3 unguided seeds, confidence and RMSD to the deposited model
 LAYERNORM_TYPE=torch_layernorm protenix msa --input $B/json_minimal/${ID}_minimal.json --out_dir $B/msa --msa_server_mode protenix
