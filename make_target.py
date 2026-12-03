@@ -127,12 +127,15 @@ if upd.exists():
         pc = e.get("proteinChain", {})
         if pc.get("unpairedMsaPath"):
             listed[pc["sequence"]] = (pc.get("pairedMsaPath"), pc["unpairedMsaPath"])
-found = {}
-for f in sorted(root.glob("**/non_pairing.a3m")):
-    q = a3m_query(f)
+found, nseq = {}, {}
+for f in sorted(root.glob("**/non_pairing.a3m")):            # per query, the file with the most sequences (stale
+    q = a3m_query(f)                                           # query-only files from a failed search lose)
+    n = sum(l.startswith(">") for l in f.read_text().splitlines())
+    if n <= nseq.get(q, 0):
+        continue
     k = f.parent.name
     pair = next((p for p in (f.parent / "pairing.a3m", root / "msa" / "complex" / k / "pairing.a3m") if p.exists()), None)
-    found.setdefault(q, (str(pair) if pair else None, str(f)))
+    found[q], nseq[q] = (str(pair) if pair else None, str(f)), n
 missing = []
 for k, c in enumerate(chains):
     seq = c["proteinChain"]["sequence"]

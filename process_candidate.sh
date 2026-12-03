@@ -59,13 +59,15 @@ fi
 msa_ok() { python - "$B/msa/${ID}_minimal/msa" <<'PY'
 import glob, sys
 fs = sorted(glob.glob(sys.argv[1] + "/**/non_pairing.a3m", recursive=True))
-bad = []
+best = {}                                     # per query sequence, the file with the most sequences
 for f in fs:
     lines = open(f).read().split("\n")
     n = sum(l.startswith(">") for l in lines)
-    q = next((lines[i + 1] for i, l in enumerate(lines) if l.startswith(">")), "")
-    if len(q.strip()) >= 50 and n <= 1: bad.append(f)
-print(f"MSA check: {len(fs)} files, {len(bad)} long chains with query only"); sys.exit(0 if fs and not bad else 1)
+    q = next((lines[i + 1] for i, l in enumerate(lines) if l.startswith(">")), "").strip()
+    best[q] = max(best.get(q, 0), n)
+bad = [q for q, n in best.items() if len(q) >= 50 and n <= 1]
+print(f"MSA check: {len(fs)} files, {len(best)} sequences, {len(bad)} long ones with query only")
+sys.exit(0 if best and not bad else 1)
 PY
 }
 if msa_ok; then echo "MSA present: skipping the search"; else
