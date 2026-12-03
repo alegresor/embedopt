@@ -116,16 +116,33 @@ def a3m_query(p):
     i = next(k for k, l in enumerate(lines) if l.startswith(">"))
     return "".join(c for c in lines[i + 1].strip() if not c.islower())
 
-# Pick, for each sequence, the MSA directory whose query equals it (the server's numbering of msa/<k> need not
-# follow the input order).
-dirs = sorted((B / "msa" / f"{ID}_minimal" / "msa").glob("*/non_pairing.a3m"))
+# MSA files per sequence: Protenix's own <ID>_minimal-update-msa.json if it lists them (any server layout), else a
+# recursive search matched by query sequence: non_pairing.a3m anywhere under msa/<ID>_minimal, and pairing.a3m in the
+# same folder or in complex/<k>/ (ColabFold layout).
+root = B / "msa" / f"{ID}_minimal"
+upd = B / "json_minimal" / f"{ID}_minimal-update-msa.json"
+listed = {}
+if upd.exists():
+    for e in json.load(open(upd))[0].get("sequences", []):
+        pc = e.get("proteinChain", {})
+        if pc.get("unpairedMsaPath"):
+            listed[pc["sequence"]] = (pc.get("pairedMsaPath"), pc["unpairedMsaPath"])
+found = {}
+for f in sorted(root.glob("**/non_pairing.a3m")):
+    q = a3m_query(f)
+    k = f.parent.name
+    pair = next((p for p in (f.parent / "pairing.a3m", root / "msa" / "complex" / k / "pairing.a3m") if p.exists()), None)
+    found.setdefault(q, (str(pair) if pair else None, str(f)))
 missing = []
 for k, c in enumerate(chains):
-    hit = [d.parent for d in dirs if a3m_query(d) == c["proteinChain"]["sequence"]]
+    seq = c["proteinChain"]["sequence"]
+    hit = listed.get(seq) if seq in listed and Path(listed[seq][1]).exists() else found.get(seq)
     if hit:
-        d = hit[0]
-        c["proteinChain"].update(pairedMsaPath=str(d / "pairing.a3m"), unpairedMsaPath=str(d / "non_pairing.a3m"))
-        print(f"sequence {k} ({len(c['proteinChain']['sequence'])} aa): MSA {d.relative_to(B)}")
+        pair, unp = hit
+        c["proteinChain"]["unpairedMsaPath"] = str(Path(unp).resolve())
+        if pair: c["proteinChain"]["pairedMsaPath"] = str(Path(pair).resolve())
+        print(f"sequence {k} ({len(seq)} aa): MSA {Path(unp).resolve().relative_to(B)}"
+              + ("" if pair else " (no paired MSA)"))
     else:
         missing.append(k)
 cfg["sequences"] = chains + lig_entries

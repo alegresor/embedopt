@@ -58,7 +58,7 @@ fi
 # an MSA counts only if every chain of >= 50 residues has more than its query (a failed search writes query-only files)
 msa_ok() { python - "$B/msa/${ID}_minimal/msa" <<'PY'
 import glob, sys
-fs = sorted(glob.glob(sys.argv[1] + "/*/non_pairing.a3m"))
+fs = sorted(glob.glob(sys.argv[1] + "/**/non_pairing.a3m", recursive=True))
 bad = []
 for f in fs:
     lines = open(f).read().split("\n")
@@ -70,10 +70,13 @@ PY
 }
 if msa_ok; then echo "MSA present: skipping the search"; else
   rm -rf $B/msa/${ID}_minimal
-  LAYERNORM_TYPE=torch_layernorm protenix msa --input $B/json_minimal/${ID}_minimal.json --out_dir $B/msa --msa_server_mode protenix
+  # ColabFold's server (the Protenix server failed for every input on 2026-12-03); Protenix 2.0 reads its address here
+  MMSEQS_SERVICE_HOST_URL=https://api.colabfold.com LAYERNORM_TYPE=torch_layernorm \
+      protenix msa --input $B/json_minimal/${ID}_minimal.json --out_dir $B/msa --msa_server_mode colabfold
   msa_ok || { echo "MSA search failed (query-only MSAs): not running the prior screen"; exit 1; }
 fi
-for f in $B/msa/${ID}_minimal/msa/*/*.a3m; do [ -f $f.full ] || cp $f $f.full; awk '/^>/{n++} n<=2048' $f.full > $f; done
+for f in $(find $B/msa/${ID}_minimal -name non_pairing.a3m -o -name pairing.a3m); do
+  [ -f $f.full ] || cp $f $f.full; awk '/^>/{n++} n<=2048' $f.full > $f; done
 python make_target.py $ID --keep-ligands --allow-gaps | tail -2
 for s in 201 202 203; do make run SYSTEM=$ID METHOD=base SEEDS=$s TAG=_s$s > out/${ID}_base_s$s.log 2>&1; done
 { for s in 201 202 203; do
