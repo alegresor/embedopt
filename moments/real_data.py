@@ -61,17 +61,34 @@ def radial_ctf(kappa, dfU, dfV, kv, cs_mm, Q, phase_deg=0.0, bfac=0.0, scale=1.0
 
 # ------------------------------------------------------------------------------------------------ STAR / images
 def read_particles(star):
+    """RELION 3.1+ (optics + particles tables) or RELION <= 3.0 (one table, optics columns per particle). Pixel size
+    from rlnImagePixelSize, or rlnDetectorPixelSize (um) / rlnMagnification; box size None if the STAR file lacks it
+    (then read from the stack header)."""
     import starfile
+    import pandas as pd
 
     d = starfile.read(star)
-    p, o = d["particles"], d["optics"]
-    p = p.merge(o, on="rlnOpticsGroup", how="left", suffixes=("", "_optics"))
+    if isinstance(d, pd.DataFrame):
+        p, o = d, None
+    else:
+        p = d["particles"] if "particles" in d else list(d.values())[-1]
+        o = d.get("optics")
+    if o is not None and "rlnOpticsGroup" in p and "rlnOpticsGroup" in o:
+        p = p.merge(o, on="rlnOpticsGroup", how="left", suffixes=("", "_optics"))
     col = lambda c, v: p[c].to_numpy(float) if c in p else np.full(len(p), v)
+    if "rlnImagePixelSize" in p:
+        px = float(p["rlnImagePixelSize"].iloc[0])
+    elif "rlnDetectorPixelSize" in p and "rlnMagnification" in p:
+        px = float(p["rlnDetectorPixelSize"].iloc[0]) * 1e4 / float(p["rlnMagnification"].iloc[0])
+    else:
+        raise SystemExit("no pixel size in the STAR file (rlnImagePixelSize or rlnDetectorPixelSize/rlnMagnification)")
+    L = int(p["rlnImageSize"].iloc[0]) if "rlnImageSize" in p else None
     meta = dict(dfU=col("rlnDefocusU", 0), dfV=col("rlnDefocusV", 0), ang=col("rlnDefocusAngle", 0),
                 kv=col("rlnVoltage", 300), cs=col("rlnSphericalAberration", 2.7), Q=col("rlnAmplitudeContrast", 0.1),
                 phase=col("rlnPhaseShift", 0), bfac=col("rlnCtfBfactor", 0), scale=col("rlnCtfScalefactor", 1),
-                ox=col("rlnOriginXAngst", 0), oy=col("rlnOriginYAngst", 0),
-                p=float(o["rlnImagePixelSize"].iloc[0]), L=int(o["rlnImageSize"].iloc[0]))
+                ox=col("rlnOriginXAngst", 0) if "rlnOriginXAngst" in p else col("rlnOriginX", 0) * px,
+                oy=col("rlnOriginYAngst", 0) if "rlnOriginYAngst" in p else col("rlnOriginY", 0) * px,
+                p=px, L=L)
     idx, fn = zip(*(s.split("@") for s in p["rlnImageName"]))
     return meta, np.array(idx, int) - 1, np.array(fn)
 
@@ -251,6 +268,11 @@ def ctf_of(meta, r, kappa):
 def cmd_stack(a):
     dev = "cuda" if torch.cuda.is_available() else "cpu"
     meta, idx, fn = read_particles(a.star)
+    if meta["L"] is None:                                     # RELION <= 3.0: box size from the first stack's header
+        import mrcfile
+        k = resolve(a.root, fn[0])
+        with mrcfile.open(os.path.join(a.root, *fn[0].split("/")[k:]), header_only=True, permissive=True) as m:
+            meta["L"] = int(m.header.nx)
     atoms = load_xstar(a.system)
     G = PolarGrid(atoms, meta["L"], meta["p"], nb3=a.nb3, Q3=a.q3, stride3=a.s3stride)
     rows = np.arange(len(idx))

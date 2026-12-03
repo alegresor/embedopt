@@ -1,25 +1,38 @@
 #!/usr/bin/env bash
 # One candidate end to end, deleting the raw particles once the moment files exist:
 #   download particle stack + STAR -> stack (unmasked, masked) -> export reward data -> delete raw -> prior screen.
-# Usage: bash process_candidate.sh <EMPIAR> <PDB> <STAR path inside the entry> <stack dir inside the entry> [GPU]
-#   e.g. bash process_candidate.sh 12180 9C91 data/J72_stack.star data 3
+# Usage: bash process_candidate.sh <EMPIAR> <PDB> <STAR path in the entry> <stack file or dir in the entry> [GPU] [ebi|pdbj]
+#   e.g. bash process_candidate.sh 13358 9I8V data/particles/EMD-52744_particlestack.star \
+#                                  data/particles/EMD-52744_particlestack.mrcs 4 ebi
+#   (WGET_OPTS=--no-check-certificate if the server's certificate cannot be verified)
 # Keeps out/real/<EMPIAR>_*.npz (~1-2 GB) and the prior screen; the raw stack (often 50-700 GB) is removed.
 set -euo pipefail
-E=$1; ID=$2; STARREL=$3; STACKREL=$4; GPU=${5:-3}
+E=$1; ID=$2; STARREL=$3; STACKREL=$4; GPU=${5:-3}; SRC=${6:-ebi}; WGET_OPTS=${WGET_OPTS:-}
 RAW=scratch/$E; mkdir -p $RAW targets/$ID out/real
 export LAYERNORM_TYPE=torch_layernorm CUDA_VISIBLE_DEVICES=$GPU PYTHONUNBUFFERED=1
 B=examples/synthetic_map_benchmark
 
 # 1. reference model (with cofactors; unmodeled loops allowed) and its radius -> mask
-[ -f targets/$ID/$ID.cif ] || wget -q -O targets/$ID/$ID.cif https://files.rcsb.org/download/$ID.cif
+[ -f targets/$ID/$ID.cif ] || wget -q $WGET_OPTS -O targets/$ID/$ID.cif https://files.rcsb.org/download/$ID.cif
 python make_target.py $ID --keep-ligands --allow-gaps | tail -4
 RP=$(python -c "import numpy as np,biotite.structure.io as b; import biotite.structure as bs; x=b.load_structure('$B/pdb_clean/$ID.pdb'); x=x[0] if isinstance(x,bs.AtomArrayStack) else x; c=x.coord; print(int(np.ceil(np.linalg.norm(c-c.mean(0),axis=1).max())))")
 R0=$((RP + 5)); R1=$((RP + 25)); echo "particle radius $RP A -> mask $R0-$R1 A"
 
-# 2. particles: STAR first (small), then the stack directory (resumable, retried)
-until rsync -av --partial rsync://empiar.pdbj.org/empiar/archive/$E/$STARREL $RAW/; do sleep 30; done
-until rsync -av --partial --append-verify --include='*/' --include='*.mrcs' --include='*.mrc' --exclude='*' \
-      rsync://empiar.pdbj.org/empiar/archive/$E/$STACKREL/ $RAW/; do sleep 30; done
+# 2. particles: STAR first (small), then the stack (single .mrcs file or a directory of them); resumable, retried
+if [ "$SRC" = ebi ]; then
+  URL=https://ftp.ebi.ac.uk/empiar/world_availability/$E
+  until wget -c $WGET_OPTS -O $RAW/$(basename $STARREL) $URL/$STARREL; do sleep 30; done
+  if [[ $STACKREL == *.mrcs ]]; then
+    until wget -c $WGET_OPTS -O $RAW/$(basename $STACKREL) $URL/$STACKREL; do sleep 30; done
+  else
+    NCUT=$(( $(echo "empiar/world_availability/$E/$STACKREL" | tr -cd '/' | wc -c) + 1 ))
+    until wget -c -r -np -nH --cut-dirs=$NCUT -e robots=off -A "*.mrcs,*.mrc" $WGET_OPTS -P $RAW $URL/$STACKREL/; do sleep 30; done
+  fi
+else
+  until rsync -av --partial rsync://empiar.pdbj.org/empiar/archive/$E/$STARREL $RAW/; do sleep 30; done
+  until rsync -av --partial --append-verify --include='*/' --include='*.mrcs' --include='*.mrc' --exclude='*' \
+        rsync://empiar.pdbj.org/empiar/archive/$E/$STACKREL/ $RAW/; do sleep 30; done
+fi
 S=$RAW/$(basename $STARREL); du -sh $RAW
 
 # 3. moments (the box must exceed the mask: stack prints the box size)
