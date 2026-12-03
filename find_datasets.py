@@ -86,11 +86,14 @@ def emdb(emd):
                 resolution=min(res) if res else None,
                 symmetry=",".join(sorted({str(p) for p in walk(j, "point_group")})) or "unreported",
                 membrane_flag=bool(MEMBRANE.search(text)),
-                pdb=sorted({str(p).upper() for p in walk(j, "pdb_id")}))
+                # only the models fitted to THIS map (crossreferences.pdb_list); walk(j, "pdb_id") also picks up
+                # starting/initial models (e.g. 1FQC for MBP, 7N6N for EMPIAR-10810), which are not built from the data
+                pdb=sorted({str(p).upper() for p in walk(j.get("crossreferences", {}).get("pdb_list", {}), "pdb_id")}))
 
 
 GQL = """query($ids: [String!]!) { entries(entry_ids: $ids) { rcsb_id
   struct_keywords { pdbx_keywords }
+  rcsb_accession_info { initial_release_date }
   rcsb_entry_info { deposited_polymer_monomer_count deposited_modeled_polymer_monomer_count
     deposited_polymer_entity_instance_count polymer_entity_count_protein
     polymer_entity_count_nucleic_acid molecular_weight } } }"""
@@ -98,7 +101,7 @@ GQL = """query($ids: [String!]!) { entries(entry_ids: $ids) { rcsb_id
 
 def pdb_batch(ids):
     """One RCSB GraphQL request per 100 PDB IDs."""
-    j = get("https://data.rcsb.org/graphql", f"pdb_{ids[0]}_{ids[-1]}_{len(ids)}",
+    j = get("https://data.rcsb.org/graphql", f"pdb2_{ids[0]}_{ids[-1]}_{len(ids)}",
             {"query": GQL, "variables": {"ids": ids}}) or {}
     out = []
     for e in (j.get("data") or {}).get("entries") or []:
@@ -109,7 +112,8 @@ def pdb_batch(ids):
                         n_protein_ent=info.get("polymer_entity_count_protein"),
                         n_na_ent=info.get("polymer_entity_count_nucleic_acid"),
                         mw_kda=info.get("molecular_weight"),
-                        keywords=(e.get("struct_keywords") or {}).get("pdbx_keywords", "")))
+                        keywords=(e.get("struct_keywords") or {}).get("pdbx_keywords", ""),
+                        released=((e.get("rcsb_accession_info") or {}).get("initial_release_date") or "")[:10]))
     return out
 
 
