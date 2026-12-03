@@ -55,7 +55,24 @@ fi
 [ "${MOMENTS_ONLY:-0}" = 1 ] && { echo "moments done: copy out/real/${E}_*.npz to the GPU machine, then PRIOR_ONLY=1"; exit 0; }
 
 # 5. prior screen: MSA (capped), 3 unguided seeds, confidence and RMSD to the deposited model
-LAYERNORM_TYPE=torch_layernorm protenix msa --input $B/json_minimal/${ID}_minimal.json --out_dir $B/msa --msa_server_mode protenix
+# an MSA counts only if every chain of >= 50 residues has more than its query (a failed search writes query-only files)
+msa_ok() { python - "$B/msa/${ID}_minimal/msa" <<'PY'
+import glob, sys
+fs = sorted(glob.glob(sys.argv[1] + "/*/non_pairing.a3m"))
+bad = []
+for f in fs:
+    lines = open(f).read().split("\n")
+    n = sum(l.startswith(">") for l in lines)
+    q = next((lines[i + 1] for i, l in enumerate(lines) if l.startswith(">")), "")
+    if len(q.strip()) >= 50 and n <= 1: bad.append(f)
+print(f"MSA check: {len(fs)} files, {len(bad)} long chains with query only"); sys.exit(0 if fs and not bad else 1)
+PY
+}
+if msa_ok; then echo "MSA present: skipping the search"; else
+  rm -rf $B/msa/${ID}_minimal
+  LAYERNORM_TYPE=torch_layernorm protenix msa --input $B/json_minimal/${ID}_minimal.json --out_dir $B/msa --msa_server_mode protenix
+  msa_ok || { echo "MSA search failed (query-only MSAs): not running the prior screen"; exit 1; }
+fi
 for f in $B/msa/${ID}_minimal/msa/*/*.a3m; do [ -f $f.full ] || cp $f $f.full; awk '/^>/{n++} n<=2048' $f.full > $f; done
 python make_target.py $ID --keep-ligands --allow-gaps | tail -2
 for s in 201 202 203; do make run SYSTEM=$ID METHOD=base SEEDS=$s TAG=_s$s > out/${ID}_base_s$s.log 2>&1; done
