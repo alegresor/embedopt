@@ -769,7 +769,7 @@ def is_map(path):
     return str(path).lower().endswith((".map", ".mrc", ".map.gz", ".mrc.gz"))
 
 
-def map_moments(G, path, dev, mask_r=None, soft=10.0):
+def map_moments(G, path, dev, mask_r=None, soft=10.0, center="com"):
     """Model moments of a 3D map instead of atoms: F(kappa omega) at the S^2 nodes of each shell by a type-2 NUFFT
     of the map (re-centred on its centre of mass, inside a soft spherical mask), then the same SH projection as
     image_checks.coefficients64. A per-shell scale (sharpening, B-factor) does not matter for the correlations."""
@@ -787,6 +787,9 @@ def map_moments(G, path, dev, mask_r=None, soft=10.0):
     thr = np.percentile(V[V > 0], 90) if (V > 0).any() else 0
     wcom = np.where(V > thr, V, 0)
     com = (X * wcom[..., None]).sum((0, 1, 2)) / wcom.sum()
+    off = com.copy()                                   # centre of mass relative to the box centre (A)
+    if center == "box":                                # as the particles are centred by the refined origins
+        com = np.zeros(3)
     r = np.linalg.norm(X - com, axis=-1)
     R = mask_r or 1.1 * G.r_max / 1.2 + 10
     w = np.where(r < R, 1.0, np.where(r < R + soft, 0.5 * (1 + np.cos(np.pi * (r - R) / soft)), 0.0))
@@ -801,8 +804,9 @@ def map_moments(G, path, dev, mask_r=None, soft=10.0):
     A = np.stack(F) @ WYc
     im = ImageMoments(G.kappa, G.r_max, L=G.L, nb3=G.nb3, Q3=G.Q3, dev=dev, dtype=torch.float64)
     mm = im.moments(torch.as_tensor(A, dtype=torch.complex128, device=dev))
-    print(f"   map {os.path.basename(path)}: {tuple(N)} x {p:.3f} A, centre of mass offset "
-          f"{np.round(com, 1).tolist()} A, mask radius {R:.0f} A (+{soft:.0f} soft)")
+    print(f"   map {os.path.basename(path)}: {tuple(N)} x {p:.3f} A, centre of mass offset from the box centre "
+          f"{np.round(off, 1).tolist()} A ({np.linalg.norm(off):.1f} A), moments about the {center}, "
+          f"mask radius {R:.0f} A (+{soft:.0f} soft)")
     return {k: v.detach().cpu().numpy() for k, v in mm.items() if k in ("a", "c2", "c3")}, im, A
 
 
@@ -840,7 +844,7 @@ def cmd_compare(a):
     if a.biasfree:
         rows, cors, pose_rows = [], [], []
         for name, at in models:
-            m, im, A_ = map_moments(G, at, dev) if isinstance(at, str) else model_moments(G, at, dev)
+            m, im, A_ = map_moments(G, at, dev, center=a.map_center) if isinstance(at, str) else model_moments(G, at, dev)
             m = {k: (v.detach().cpu().numpy() if torch.is_tensor(v) else v) for k, v in m.items() if k in ("a", "c2", "c3")}
             if name == "x*":
                 dn, e = compare_biasfree(name, data, halves, m, G, a.dmin, rows)
@@ -1065,6 +1069,8 @@ def main():
     c.add_argument("--alpha-from", default=None, help="unmasked .npz of the same particles (needed for masked data)")
     c.add_argument("--eval-half", type=int, choices=(0, 1), default=None, help="score against one half only")
     c.add_argument("--mix-with", default=None, help="structure mixed with x* (e.g. the monomer decoy)")
+    c.add_argument("--map-center", choices=("com", "box"), default="com",
+                   help="moments of a --model map about its centre of mass or its box centre")
     c.add_argument("--mix-w", type=float, nargs="+", default=[0, 0.05, 0.1, 0.2, 0.3, 0.5, 0.7, 1.0])
     c.add_argument("--bfactor-cif", default=None, help="deposited mmCIF of x*: scan per-atom B-factors")
     c.add_argument("--bgamma", type=float, nargs="+", default=[0, 0.5, 1, 1.5, 2, 3])
