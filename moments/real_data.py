@@ -614,14 +614,16 @@ def mixture_scan(a, G, atoms, data, halves, dev, rel2, rel3):
         print(line, flush=True)
 
 
-def model_moments_B(G, atoms, B, dev):
-    """moments.image_data.model_moments with per-atom isotropic B-factors B (N,) instead of a uniform 50 A^2."""
+def model_moments_B(G, atoms, B, dev, offset=None):
+    """moments.image_data.model_moments with per-atom isotropic B-factors B (N,) instead of a uniform 50 A^2, and
+    optionally about the point (centre of mass - offset) instead of the centre of mass (particles centred on a
+    refinement box whose centre is not the complex's centre of mass; offset = map centre of mass - box centre)."""
     from moments import image_checks as ic
     from moments.invariants import form_factors
     from moments.image_moments import ImageMoments
 
     x = atoms.coord.astype(np.float64)
-    x = x - x.mean(0)
+    x = x - x.mean(0) + (0 if offset is None else np.asarray(offset, float))
     rho = form_factors(atoms.element, G.kappa, 0.0) * np.exp(-np.asarray(B, float)[:, None] * G.kappa[None] ** 2 / 4)
     omega, WYc = ic.s2_quadrature64(G.L)
     A = ic.coefficients64(x, rho, G.kappa, omega, WYc)
@@ -844,7 +846,12 @@ def cmd_compare(a):
     if a.biasfree:
         rows, cors, pose_rows = [], [], []
         for name, at in models:
-            m, im, A_ = map_moments(G, at, dev, center=a.map_center) if isinstance(at, str) else model_moments(G, at, dev)
+            if isinstance(at, str):
+                m, im, A_ = map_moments(G, at, dev, center=a.map_center)
+            elif a.center_offset is not None:              # x* and structures in its frame: about COM - offset
+                m, im, A_ = model_moments_B(G, at, np.full(len(at), 50.0), dev, offset=a.center_offset)
+            else:
+                m, im, A_ = model_moments(G, at, dev)
             m = {k: (v.detach().cpu().numpy() if torch.is_tensor(v) else v) for k, v in m.items() if k in ("a", "c2", "c3")}
             if name == "x*":
                 dn, e = compare_biasfree(name, data, halves, m, G, a.dmin, rows)
@@ -1069,6 +1076,9 @@ def main():
     c.add_argument("--alpha-from", default=None, help="unmasked .npz of the same particles (needed for masked data)")
     c.add_argument("--eval-half", type=int, choices=(0, 1), default=None, help="score against one half only")
     c.add_argument("--mix-with", default=None, help="structure mixed with x* (e.g. the monomer decoy)")
+    c.add_argument("--center-offset", type=float, nargs=3, default=None, metavar=("DX", "DY", "DZ"),
+                   help="moments of x* and --model structures about (centre of mass - offset) [A], offset = the map's "
+                        "centre of mass minus its box centre (printed by --map-center); structures must be in x*'s frame")
     c.add_argument("--map-center", choices=("com", "box"), default="com",
                    help="moments of a --model map about its centre of mass or its box centre")
     c.add_argument("--mix-w", type=float, nargs="+", default=[0, 0.05, 0.1, 0.2, 0.3, 0.5, 0.7, 1.0])
