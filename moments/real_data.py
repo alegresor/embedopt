@@ -728,6 +728,75 @@ def oracle_pose(a, G, models, data, halves, dev, rel2, rel3, fitted):
         print(f"      {name[:32]:<32} c2 {r2[rel2].mean():+.3f}   c3 {r3[rel3].mean():+.3f}", flush=True)
 
 
+def fit_offset(G, atoms, data, rel2, rel3, keep3, dev, grid=20.0, step=5.0, iters=150):
+    """Centre of the particle relative to the structure's centre of mass, fitted from the data: maximize the mean c2 +
+    c3 correlation over a translation delta. Vhat on the shell nodes is computed once; a shift only multiplies it by
+    exp(2 pi i kappa omega . delta). Coarse grid (c2, shells 1-6) over [-grid, grid]^3, then Adam on c2 + c3."""
+    from moments import image_checks as ic
+    from moments.invariants import form_factors
+    from moments.image_moments import ImageMoments
+
+    x = torch.as_tensor(atoms.coord - atoms.coord.mean(0), dtype=torch.float64, device=dev)
+    rho = torch.as_tensor(form_factors(atoms.element, G.kappa, 50.0), dtype=torch.float64, device=dev)
+    om, WYc = ic.s2_quadrature64(G.L)
+    om = torch.as_tensor(om, dtype=torch.float64, device=dev)
+    WYc = torch.as_tensor(WYc, dtype=torch.complex128, device=dev)
+    K = torch.as_tensor(G.kappa, dtype=torch.float64, device=dev)
+    V = []
+    for k in range(len(K)):                                         # Vhat(kappa omega) = sum_n rho_n e^{-2 pi i k.x_n}
+        acc = torch.zeros(om.shape[0], dtype=torch.complex128, device=dev)
+        for i in range(0, len(x), 2048):
+            ph = -2 * np.pi * K[k] * (x[i:i + 2048] @ om.T)
+            acc += (rho[i:i + 2048, k:k + 1] * torch.exp(1j * ph)).sum(0)
+        V.append(acc)
+    V = torch.stack(V)                                              # (NK, nodes)
+    im = ImageMoments(G.kappa, G.r_max, L=G.L, nb3=G.nb3, Q3=G.Q3, dev=dev, dtype=torch.float64)
+    d2 = torch.as_tensor(data["c2"], device=dev)[:, torch.as_tensor(rel2, device=dev)]
+    k3 = torch.as_tensor(keep3, device=dev); r3 = torch.as_tensor(rel3, device=dev)
+    d3 = torch.as_tensor(data["c3"], device=dev)[k3][..., r3]
+    low = torch.as_tensor(np.array([[i < 6 and j < 6 for j in range(len(K))] for i in range(len(K))])[rel2], device=dev)
+
+    def corr(delta, third=True):
+        A = (V * torch.exp(2j * np.pi * K[:, None] * (om @ delta))[None].squeeze(0)) @ WYc
+        m = im.moments(A)
+        c2 = m["c2"][:, torch.as_tensor(rel2, device=dev)]
+        r2 = (c2.conj() * d2).real.sum(0) / (c2.abs().pow(2).sum(0) * d2.abs().pow(2).sum(0)).sqrt().clamp_min(1e-300)
+        if not third:
+            return r2[low].mean()
+        c3 = m["c3"][k3][..., r3]
+        r3_ = (c3.conj() * d3).real.sum(0) / (c3.abs().pow(2).sum(0) * d3.abs().pow(2).sum(0)).sqrt().clamp_min(1e-300)
+        return r2.mean(), r3_.mean()
+
+    g = np.arange(-grid, grid + 1e-9, step)
+    best, bd = -9.0, np.zeros(3)
+    with torch.no_grad():
+        for dx in g:
+            for dy in g:
+                for dz in g:
+                    c = float(corr(torch.tensor([dx, dy, dz], dtype=torch.float64, device=dev), third=False))
+                    if c > best: best, bd = c, np.array([dx, dy, dz])
+    delta = torch.tensor(bd, dtype=torch.float64, device=dev, requires_grad=True)
+    opt = torch.optim.Adam([delta], lr=0.5)
+    for _ in range(iters):
+        opt.zero_grad(); r2, r3_ = corr(delta); (-(r2 + r3_)).backward(); opt.step()
+    with torch.no_grad():
+        r2, r3_ = corr(delta); r20, r30 = corr(torch.zeros(3, dtype=torch.float64, device=dev))
+    return delta.detach().cpu().numpy(), float(r2), float(r3_), float(r20), float(r30)
+
+
+def offset_scan(a, G, models, data, halves, dev, rel2, rel3):
+    keep3 = biasfree_masks(G, a.dmin)[1][:, :, 0, 0, 0]
+    print(f"\n   fitted particle centre (offset delta from each structure's centre of mass; grid +-20 A, then Adam)")
+    print(f"   {'structure':<32} {'delta (A)':>24}  |delta|   c2 / c3 at delta   (at the centre of mass)")
+    for name, at in models:
+        if isinstance(at, str):
+            continue
+        t0 = time.time()
+        d, r2, r3, r20, r30 = fit_offset(G, at, data, rel2, rel3, keep3, dev)
+        print(f"   {name[:32]:<32} {np.array2string(np.round(d, 1)):>24}  {np.linalg.norm(d):5.1f}   "
+              f"{r2:+.3f} / {r3:+.3f}   ({r20:+.3f} / {r30:+.3f})   {time.time() - t0:.0f} s", flush=True)
+
+
 def compare_biasfree(name, data, halves, m, G, dmin, rows):
     M2, M3 = biasfree_masks(G, dmin)
     sign = np.sign((data["a"][0] / m["a"][0]).real) or 1.0
@@ -890,6 +959,8 @@ def cmd_compare(a):
             print(f"   {name[:24]:<24} " + " ".join(f"{v:+.2f}" for v in row))
         hrow = [h2[i][pairs[i]].mean() for i in range(NK)]
         print(f"   {'(half vs half)':<24} " + " ".join(f"{v:+.2f}" for v in hrow))
+        if a.fit_offset:
+            offset_scan(a, G, models, data, halves, dev, rel2, rel3)
         if a.mix_with:
             mixture_scan(a, G, atoms, data, halves, dev, rel2, rel3)
         if a.bfactor_cif:
@@ -1079,6 +1150,8 @@ def main():
     c.add_argument("--center-offset", type=float, nargs=3, default=None, metavar=("DX", "DY", "DZ"),
                    help="moments of x* and --model structures about (centre of mass - offset) [A], offset = the map's "
                         "centre of mass minus its box centre (printed by --map-center); structures must be in x*'s frame")
+    c.add_argument("--fit-offset", action="store_true",
+                   help="fit each structure's particle centre (3D offset from its centre of mass) to the data")
     c.add_argument("--map-center", choices=("com", "box"), default="com",
                    help="moments of a --model map about its centre of mass or its box centre")
     c.add_argument("--mix-w", type=float, nargs="+", default=[0, 0.05, 0.1, 0.2, 0.3, 0.5, 0.7, 1.0])
