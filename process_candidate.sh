@@ -26,14 +26,14 @@ if [ "${PRIOR_ONLY:-0}" != 1 ]; then
 if [ "$SRC" = ebi ]; then
   URL=ftp://ftp.ebi.ac.uk/empiar/world_availability/$E     # FTP: no HTTPS rate limits
   if command -v aria2c > /dev/null; then                   # parallel connections (several times faster than wget)
-    A="aria2c -c --max-tries=0 --retry-wait=30 --summary-interval=300 -U Mozilla/5.0"
+    A="aria2c -c --max-tries=0 --retry-wait=30 --summary-interval=300 -U Mozilla/5.0 --file-allocation=none --lowest-speed-limit=20K --max-connection-per-server=16"
     $A -d $RAW -o $(basename $STARREL) $URL/$STARREL
     if [[ $STACKREL == *.mrc* ]]; then
-      $A -x 8 -s 8 -k 64M -d $RAW -o $(basename $STACKREL) $URL/$STACKREL
+      $A -x 16 -s 16 -k 16M -d $RAW -o $(basename $STACKREL) $URL/$STACKREL
     else                                                   # a folder of stacks: list it over FTP, 8 files at a time
       curl -s --max-time 300 "$URL/$STACKREL/" | awk '{print $9}' | grep -E '\.mrcs?$' | sed "s#^#$URL/$STACKREL/#" > $RAW/files.txt
       echo "$(wc -l < $RAW/files.txt) stack files"
-      $A -j 8 -x 2 -d $RAW -i $RAW/files.txt
+      $A -j 16 -x 2 -d $RAW -i $RAW/files.txt
       for f in $(sed 's#.*/##' $RAW/files.txt); do [ -s $RAW/$f ] || { echo "missing $f"; exit 1; }; done
     fi
   else
