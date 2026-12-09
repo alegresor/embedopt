@@ -5,6 +5,7 @@ stars/12180/
 logs_*.txt
 mem_probe.out
 mem_probe_*.out
+*.mrc
 
 *.cif
 *.fasta
