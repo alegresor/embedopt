@@ -10,7 +10,7 @@
 # Keeps out/real/<EMPIAR>_*.npz (~1-2 GB) and the prior screen; the raw stack (often 50-700 GB) is removed.
 set -euo pipefail
 E=$1; ID=$2; STARREL=$3; STACKREL=$4; GPU=${5:-3}; SRC=${6:-ebi}; WGET_OPTS=${WGET_OPTS:-}
-RAW=scratch/$E; mkdir -p $RAW targets/$ID out/real
+RAW=${SCRATCH:-/mnt/win/scratch}/$E; mkdir -p $RAW targets/$ID out/real
 export LAYERNORM_TYPE=torch_layernorm CUDA_VISIBLE_DEVICES=$GPU PYTHONUNBUFFERED=1
 B=examples/synthetic_map_benchmark
 
