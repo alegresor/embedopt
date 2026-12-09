@@ -26,14 +26,21 @@ if [ "${PRIOR_ONLY:-0}" != 1 ]; then
 if [ "$SRC" = ebi ]; then
   URL=ftp://ftp.ebi.ac.uk/empiar/world_availability/$E     # FTP: no HTTPS rate limits
   if command -v aria2c > /dev/null; then                   # parallel connections (several times faster than wget)
-    A="aria2c -c --max-tries=0 --retry-wait=30 --summary-interval=300 -U Mozilla/5.0 --file-allocation=none --lowest-speed-limit=20K --max-connection-per-server=16"
-    $A -d $RAW -o $(basename $STARREL) $URL/$STARREL
+    A="aria2c -c --max-tries=0 --retry-wait=30 --summary-interval=300 -U Mozilla/5.0 --file-allocation=none --max-connection-per-server=16"
+    until $A -d $RAW -o $(basename $STARREL) $URL/$STARREL; do sleep 30; done     # aria2c exits nonzero on any failed file
     if [[ $STACKREL == *.mrc* ]]; then
-      $A -x 16 -s 16 -k 16M -d $RAW -o $(basename $STACKREL) $URL/$STACKREL
+      # single large stack: HTTPS (EBI's FTP caps connections per client at ~2; HTTPS allows ~8-16)
+      until $A -x 16 -s 16 -k 16M -d $RAW -o $(basename $STACKREL) \
+            https://ftp.ebi.ac.uk/empiar/world_availability/$E/$STACKREL; do sleep 30; done
     else                                                   # a folder of stacks: list it over FTP, 8 files at a time
       curl -s --max-time 300 "$URL/$STACKREL/" | awk '{print $9}' | grep -E '\.mrcs?$' | sed "s#^#$URL/$STACKREL/#" > $RAW/files.txt
-      echo "$(wc -l < $RAW/files.txt) stack files"
-      $A -j 16 -x 2 -d $RAW -i $RAW/files.txt
+      NF=$(wc -l < $RAW/files.txt); echo "$NF stack files"
+      if [ "$NF" -le 4 ]; then      # a few large files: HTTPS with many connections each (FTP caps at ~2 per client)
+        sed -i 's#^ftp://#https://#' $RAW/files.txt
+        until $A -j 2 -x 16 -s 16 -k 16M -d $RAW -i $RAW/files.txt; do echo "retrying incomplete files $(date)"; sleep 30; done
+      else                          # many small files: FTP, 16 at a time
+        until $A -j 16 -x 2 -d $RAW -i $RAW/files.txt; do echo "retrying incomplete files $(date)"; sleep 30; done
+      fi
       for f in $(sed 's#.*/##' $RAW/files.txt); do [ -s $RAW/$f ] || { echo "missing $f"; exit 1; }; done
     fi
   else
