@@ -10,7 +10,8 @@
 # Keeps out/real/<EMPIAR>_*.npz (~1-2 GB) and the prior screen; the raw stack (often 50-700 GB) is removed.
 set -euo pipefail
 E=$1; ID=$2; STARREL=$3; STACKREL=$4; GPU=${5:-3}; SRC=${6:-ebi}; WGET_OPTS=${WGET_OPTS:-}
-RAW=${SCRATCH:-/mnt/win/scratch}/$E; mkdir -p $RAW targets/$ID out/real
+N=${NAME:-$E}                                   # file names (NAME= for several datasets of one entry)
+RAW=${SCRATCH:-/mnt/win/scratch}/$N; mkdir -p $RAW targets/$ID out/real
 export LAYERNORM_TYPE=torch_layernorm CUDA_VISIBLE_DEVICES=$GPU PYTHONUNBUFFERED=1
 B=examples/synthetic_map_benchmark
 
@@ -23,13 +24,26 @@ R0=$((RP + 5)); R1=$((RP + 25)); echo "particle radius $RP A -> mask $R0-$R1 A"
 if [ "${PRIOR_ONLY:-0}" != 1 ]; then
 # 2. particles: STAR first (small), then the stack (single .mrcs file or a directory of them); resumable, retried
 if [ "$SRC" = ebi ]; then
-  URL=https://ftp.ebi.ac.uk/empiar/world_availability/$E
-  until wget -c $WGET_OPTS -O $RAW/$(basename $STARREL) $URL/$STARREL; do sleep 30; done
-  if [[ $STACKREL == *.mrcs ]]; then
-    until wget -c $WGET_OPTS -O $RAW/$(basename $STACKREL) $URL/$STACKREL; do sleep 30; done
+  URL=ftp://ftp.ebi.ac.uk/empiar/world_availability/$E     # FTP: no HTTPS rate limits
+  if command -v aria2c > /dev/null; then                   # parallel connections (several times faster than wget)
+    A="aria2c -c --max-tries=0 --retry-wait=30 --summary-interval=300 -U Mozilla/5.0"
+    $A -d $RAW -o $(basename $STARREL) $URL/$STARREL
+    if [[ $STACKREL == *.mrc* ]]; then
+      $A -x 8 -s 8 -k 64M -d $RAW -o $(basename $STACKREL) $URL/$STACKREL
+    else                                                   # a folder of stacks: list it over FTP, 8 files at a time
+      curl -s --max-time 300 "$URL/$STACKREL/" | awk '{print $9}' | grep -E '\.mrcs?$' | sed "s#^#$URL/$STACKREL/#" > $RAW/files.txt
+      echo "$(wc -l < $RAW/files.txt) stack files"
+      $A -j 8 -x 2 -d $RAW -i $RAW/files.txt
+      for f in $(sed 's#.*/##' $RAW/files.txt); do [ -s $RAW/$f ] || { echo "missing $f"; exit 1; }; done
+    fi
   else
-    NCUT=$(( $(echo "empiar/world_availability/$E/$STACKREL" | tr -cd '/' | wc -c) + 1 ))
-    until wget -c -r -np -nH --cut-dirs=$NCUT -e robots=off -A "*.mrcs,*.mrc" $WGET_OPTS -P $RAW $URL/$STACKREL/; do sleep 30; done
+    until wget -c $WGET_OPTS -O $RAW/$(basename $STARREL) $URL/$STARREL; do sleep 30; done
+    if [[ $STACKREL == *.mrc* ]]; then
+      until wget -c $WGET_OPTS -O $RAW/$(basename $STACKREL) $URL/$STACKREL; do sleep 30; done
+    else
+      NCUT=$(( $(echo "empiar/world_availability/$E/$STACKREL" | tr -cd '/' | wc -c) + 1 ))
+      until wget -c -r -np -nH --cut-dirs=$NCUT -e robots=off -A "*.mrcs,*.mrc" $WGET_OPTS -P $RAW $URL/$STACKREL/; do sleep 30; done
+    fi
   fi
 else
   until rsync -av --partial rsync://empiar.pdbj.org/empiar/archive/$E/$STARREL $RAW/; do sleep 30; done
@@ -39,20 +53,20 @@ fi
 S=$RAW/$(basename $STARREL); du -sh $RAW
 
 # 3. moments (the box must exceed the mask: stack prints the box size)
-python -m moments.real_data stack --star $S --root $RAW --system $ID --center origins --out out/real/${E}_origins.npz
+python -m moments.real_data stack --star $S --root $RAW --system $ID --center origins --out out/real/${N}_origins.npz
 python -m moments.real_data stack --star $S --root $RAW --system $ID --center origins --mask $R0 $R1 \
-       --out out/real/${E}_origins_mask.npz
-python -m moments.real_data export --data out/real/${E}_origins_mask.npz --alpha-from out/real/${E}_origins.npz \
+       --out out/real/${N}_origins_mask.npz
+python -m moments.real_data export --data out/real/${N}_origins_mask.npz --alpha-from out/real/${N}_origins.npz \
        --system $ID --dmin 4
-python -m moments.real_data export --data out/real/${E}_origins_mask.npz --alpha-from out/real/${E}_origins.npz \
+python -m moments.real_data export --data out/real/${N}_origins_mask.npz --alpha-from out/real/${N}_origins.npz \
        --system $ID --dmin 4 --use-half 0
 
 # 4. delete the raw particles once all four moment files exist
-for f in out/real/${E}_origins.npz out/real/${E}_origins_mask.npz out/real/${E}_origins_mask_corr.npz \
-         out/real/${E}_origins_mask_corr_h0.npz; do [ -s $f ] || { echo "missing $f: raw data kept"; exit 1; }; done
+for f in out/real/${N}_origins.npz out/real/${N}_origins_mask.npz out/real/${N}_origins_mask_corr.npz \
+         out/real/${N}_origins_mask_corr_h0.npz; do [ -s $f ] || { echo "missing $f: raw data kept"; exit 1; }; done
 rm -rf $RAW; echo "deleted $RAW"
 fi
-[ "${MOMENTS_ONLY:-0}" = 1 ] && { echo "moments done: copy out/real/${E}_*.npz to the GPU machine, then PRIOR_ONLY=1"; exit 0; }
+[ "${MOMENTS_ONLY:-0}" = 1 ] && { echo "moments done: copy out/real/${N}_*.npz to the GPU machine, then PRIOR_ONLY=1"; exit 0; }
 
 # 5. prior screen: MSA (capped), 3 unguided seeds, confidence and RMSD to the deposited model
 # an MSA counts only if every chain of >= 50 residues has more than its query (a failed search writes query-only files)

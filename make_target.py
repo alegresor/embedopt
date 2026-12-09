@@ -60,7 +60,10 @@ for e in ents:
                                           f"(rerun with --allow-gaps to keep them unmodeled)")
             if gap: gaps_seen.append((c, gap))
         if "X" in full[lo - 1:hi]: sys.exit(f"entity {e.name}: non-standard residue in modeled range: {full[lo - 1:hi]}")
-        groups.append(dict(entity=e.name, chains=cs, lo=lo, hi=hi, seq=full[lo - 1:hi], full=full))
+        pt = e.polymer_type
+        kind = ("rnaSequence" if pt == gemmi.PolymerType.Rna else "dnaSequence" if pt == gemmi.PolymerType.Dna
+                else "proteinChain")
+        groups.append(dict(entity=e.name, chains=cs, lo=lo, hi=hi, seq=full[lo - 1:hi], full=full, kind=kind))
         print(f"entity {e.name}: chains {cs}, modeled {lo}-{hi} of {len(full)} "
               f"(dropped {lo - 1} N-term, {len(full) - hi} C-term): {full[lo - 1:hi]}")
 
@@ -98,7 +101,7 @@ print(f"x*: {len(order)} chains {order}, {sum(len(ch) for ch in st[0])} residues
       f"cell {np.round(size, 1).tolist()} A")
 
 # Minimal JSON (MSA input) and benchmark config (copy of an existing one with this target's sequences/paths).
-chains = [{"proteinChain": {"sequence": g["seq"], "count": len(g["chains"])}} for g in groups]
+chains = [{g["kind"]: {"sequence": g["seq"], "count": len(g["chains"])}} for g in groups]   # protein, RNA or DNA
 if ligs:
     from collections import Counter
     cnt = Counter(n for _, n in ligs)
@@ -138,6 +141,8 @@ for f in sorted(root.glob("**/non_pairing.a3m")):            # per query, the fi
     found[q], nseq[q] = (str(pair) if pair else None, str(f)), n
 missing = []
 for k, c in enumerate(chains):
+    if "proteinChain" not in c:                     # nucleic acids: no MSA (single-sequence)
+        continue
     seq = c["proteinChain"]["sequence"]
     hit = listed.get(seq) if seq in listed and Path(listed[seq][1]).exists() else found.get(seq)
     if hit:

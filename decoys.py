@@ -27,7 +27,7 @@ mv = np.isin(x.chain_id, a.move)
 c = x.coord[mv].mean(0)
 u = np.random.default_rng(a.seed).standard_normal(3); u /= np.linalg.norm(u)
 K = np.array([[0, -u[2], u[1]], [u[2], 0, -u[0]], [-u[1], u[0], 0]])
-ca = x.atom_name == "CA"
+ca = (x.atom_name == "CA") | (x.atom_name == "P")     # one backbone atom per residue: CA (protein), P (nucleic acid)
 
 
 def fitted(fixed, mobile):
@@ -66,7 +66,7 @@ if a.pred:
     p = bio.load_structure(a.pred)
     p = p[0] if isinstance(p, bs.AtomArrayStack) else p
     p = p[p.element != "H"]
-    pc, xc = p[p.atom_name == "CA"], x[ca]
+    pc, xc = p[(p.atom_name == "CA") | (p.atom_name == "P")], x[ca]
     if len(pc) == len(xc):
         fit = fitted(xc, pc)
         print(f"  prediction {a.pred}: CA RMSD to x* after superposition {bs.rmsd(xc, fit):.2f} A; "
