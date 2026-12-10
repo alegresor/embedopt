@@ -125,11 +125,18 @@ class Invariants:
             return self._coefficients(x.float(), rho)
 
     def _coefficients(self, x, rho):
+        return self._node_values(x, rho) @ self.WYc
+
+    def node_values(self, x, rho):
+        """Vhat(kappa omega) at the S^2 nodes of every shell: (N_kappa, Nq); coefficients = node_values @ WYc."""
+        with full_precision():
+            return self._node_values(x.float(), rho)
+
+    def _node_values(self, x, rho):
         # One shell at a time, checkpointed: the (N, Nq) phase arrays are recomputed in the backward pass instead of
         # stored for all shells (memory ~ 1 shell instead of N_kappa shells, ~30% more time)
-        V = torch.stack([checkpoint(_shell, x, self.omega, rho[:, i], k, use_reentrant=False)
-                         for i, k in enumerate(self.kappa)])
-        return V @ self.WYc
+        return torch.stack([checkpoint(_shell, x, self.omega, rho[:, i], k, use_reentrant=False)
+                            for i, k in enumerate(self.kappa)])
 
     def power(self, A):
         """a0 (N_kappa,), [C_l (N_kappa, N_kappa) for l = 0..L]."""

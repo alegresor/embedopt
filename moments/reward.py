@@ -45,7 +45,7 @@ from scipy.spatial.transform import Rotation
 
 from embedopt.reward.base import Reward
 from moments.image_moments import ImageLoss, ImageMoments, load_data
-from moments.invariants import Invariants, form_factors, match_atoms
+from moments.invariants import Invariants, form_factors, full_precision, match_atoms
 
 logger = get_logger(__name__)
 
@@ -78,6 +78,15 @@ def kabsch_rmsd(P, Q):  # min RMSD of Q onto P over O(3); returns (rmsd_proper, 
     U, _, Vt = np.linalg.svd(Q.T @ P)
     d = np.sign(np.linalg.det(U @ Vt))
     return tuple(np.sqrt(np.mean(np.sum((Q @ U @ np.diag([1.0, 1.0, s]) @ Vt - P) ** 2, -1))) for s in (d, -d))
+
+
+def kabsch_rotation(P, Q):
+    """Proper rotation R (float64, no gradient) with (P - mean P) R^T ~ Q - mean Q; P, Q (N, 3) torch."""
+    with torch.no_grad():
+        P, Q = P.double() - P.double().mean(0), Q.double() - Q.double().mean(0)
+        U, _, Vt = torch.linalg.svd(P.T @ Q)
+        d = torch.sign(torch.linalg.det(U @ Vt))
+        return (U @ torch.diag(torch.stack([torch.ones_like(d), torch.ones_like(d), d])) @ Vt).T
 
 
 def _suffix(dt, mem):
@@ -210,6 +219,9 @@ class OracleMomentReward(Reward):
                     logger.info(f"[OracleMoment] viewing density: {self.pose_mode}, degree {Pd}"
                                 + (f", {self.pose_dens.K} parameters, QP every {self.pose_every} calls"
                                    if self.pose_mode == "fit" else ""))
+                self.delta = None
+                if env("MOMENT_DELTA", "", str) or env("MOMENT_DELTA_FIT", 0, int):
+                    self._init_delta(pred_atom_array)
                 extra = ""
                 if hasattr(self.img_loss, "Ct"):  # per-degree error of the data's C_l (from c2) vs x*'s
                     C0 = self.img.moments(A_ref, third=False)["C"][: self.img_loss.lw]
@@ -310,15 +322,111 @@ class OracleMomentReward(Reward):
             self.pose_calls += 1
         return withC(self.pose.moments(A, *self.pose_nu, third=third))
 
+    def _init_delta(self, pred):
+        """Particle centre off the centre of mass (image space). The data's particles are centred at c = (heavy-atom
+        centre of mass of the model) + delta, delta in the frame of MOMENT_DELTA_REF (a structure with the model's
+        atoms, e.g. the one delta was fitted for by `real_data compare --fit-offset`; may contain {seed} and
+        wildcards). MOMENT_DELTA = "dx,dy,dz" or a json {file name of the reference: delta} (--offset-json). At every
+        call delta is carried into x0hat's frame by a Kabsch rotation on CA atoms (not differentiated), and the
+        moments are taken about c. MOMENT_DELTA_FIT = k > 0: every k calls with t <= MOMENT_DELTA_TMAX, delta is
+        refined at fixed x by MOMENT_DELTA_STEPS L-BFGS steps on the reward's own loss (phase trick: Vhat on the
+        nodes once), the move capped at MOMENT_DELTA_MAXSTEP A; without a reference, delta starts at 0 in the frame
+        of the first x0hat."""
+        import glob
+        import biotite.structure.io as bio
+
+        if getattr(self, "pose", None) is not None:
+            raise ValueError("MOMENT_DELTA with a non-uniform viewing density is not implemented")
+        spec, ref = env("MOMENT_DELTA", "", str), env("MOMENT_DELTA_REF", "", str).replace("{seed}", str(CURRENT["seed"]))
+        paths = sorted(glob.glob(ref)) if ref else []
+        if ref and len(paths) != 1:
+            raise ValueError(f"MOMENT_DELTA_REF={ref!r} matches {len(paths)} files")
+        if spec and not paths:
+            raise ValueError("MOMENT_DELTA needs MOMENT_DELTA_REF (the structure whose frame delta is given in)")
+        d = np.zeros(3)
+        if spec.endswith(".json"):
+            d = np.asarray(json.load(open(spec))[os.path.basename(paths[0])], float)
+        elif spec:
+            d = np.asarray([float(v) for v in spec.split(",")], float)
+        is_ca = lambda a: (np.asarray(a.atom_name) == "CA") & (np.asarray(a.element) == "C")
+        self.delta_ca_m = torch.as_tensor(is_ca(pred), device=self.dev)
+        self.delta_heavy = torch.as_tensor(np.asarray(pred.element) != "H", device=self.dev)
+        self.delta_ref = None
+        if paths:
+            st = bio.load_structure(paths[0])
+            st = st[0] if hasattr(st, "stack_depth") else st
+            self.delta_ref = torch.as_tensor(st.coord[is_ca(st)], dtype=torch.float64, device=self.dev)
+            if len(self.delta_ref) != int(self.delta_ca_m.sum()):
+                raise ValueError(f"MOMENT_DELTA_REF has {len(self.delta_ref)} CA atoms, the model {int(self.delta_ca_m.sum())}")
+        self.delta = torch.as_tensor(d, dtype=torch.float64, device=self.dev)
+        self.delta_every, self.delta_steps = env("MOMENT_DELTA_FIT", 0, int), env("MOMENT_DELTA_STEPS", 10, int)
+        self.delta_tmax, self.delta_cap = env("MOMENT_DELTA_TMAX", 30.0, float), env("MOMENT_DELTA_MAXSTEP", 2.0, float)
+        self.delta_calls, self.delta_info = 0, {}
+        logger.info(f"[OracleMoment] particle centre: delta {np.round(d, 2).tolist()} A in the frame of "
+                    f"{paths[0] if paths else 'the first x0hat'}" + (f"; refit every {self.delta_every} calls "
+                    f"({self.delta_steps} L-BFGS steps, t <= {self.delta_tmax:g}, cap {self.delta_cap:g} A)"
+                    if self.delta_every else ""))
+
+    def _centre(self, xf):
+        """Particle centre in x0hat's frame (gradient only through the centre of mass), refitting delta if due."""
+        ca = xf[self.delta_ca_m].detach()
+        if self.delta_ref is None:
+            self.delta_ref = ca.double().clone()
+        R = kabsch_rotation(ca, self.delta_ref)                          # x0hat frame -> reference frame
+        d = R.T @ self.delta
+        t = NOISE["t"]
+        if self.delta_every and self.delta_calls % self.delta_every == 0 and (t is None or t <= self.delta_tmax):
+            d = self._fit_delta(xf.detach(), d)
+            self.delta = R @ d
+        self.delta_calls += 1
+        return xf[self.delta_heavy].mean(0) + d.to(xf.dtype)
+
+    def _fit_delta(self, xf, d0):
+        """delta (x0hat frame) minimizing log(m12 + eps) + lambda log m3 at fixed x, from d0; move capped."""
+        third = self.order >= 3
+        cm = xf[self.delta_heavy].mean(0)
+        with torch.no_grad():
+            V = self.inv.node_values(xf[self.keep] - cm, self.rho)              # moments about cm + d: V e^{2 pi i k w.d}
+        om, K = self.inv.omega.double(), self.inv.kappa.double()
+
+        def f(d):
+            ph = 2 * np.pi * K[:, None] * (om @ d)[None]
+            with full_precision():
+                A = (V * torch.polar(torch.ones_like(ph), ph).to(V.dtype)) @ self.inv.WYc
+            m12, m3 = self.img_losses(A, third)
+            return torch.log(m12 + self.m12_eps) + (self.lam3 * torch.log(m3) if m3 is not None else 0.0)
+
+        d = d0.clone().requires_grad_(True)
+        opt = torch.optim.LBFGS([d], lr=1, max_iter=self.delta_steps, line_search_fn="strong_wolfe")
+
+        def closure():
+            opt.zero_grad()
+            v = f(d)
+            v.backward()
+            return v
+
+        with torch.enable_grad():
+            f0 = float(f(d0))
+            opt.step(closure)
+        with torch.no_grad():
+            step = d.detach() - d0
+            d1 = d0 + step * min(1.0, self.delta_cap / max(float(step.norm()), 1e-12))
+            f1 = float(f(d1))
+        if not f1 < f0:
+            d1, f1 = d0, f0
+        self.delta_info = dict(t=NOISE["t"], before=f0, after=f1, move=float((d1 - d0).norm()))
+        return d1
+
     def losses(self, x, s=0.0, space=None, third=None):
         """x: (N_model_atoms, 3) in model order; s: DW positional uncertainty (A); space: invariant | image (default:
         the reward's own). Returns (m12, m3 or None)."""
         space, third = space or self.space, (self.order >= 3 if third is None else third)
+        c = self._centre(x) if getattr(self, "delta", None) is not None and space == "image" else None
         x = x[self.keep]
         live = getattr(self, "pose", None) is not None and space == "image"
         if live:
             x = self._pose_frame(x)
-        A = self.inv.coefficients(x - x.mean(0), self.rho)
+        A = self.inv.coefficients(x - (x.mean(0) if c is None else c), self.rho)
         if space == "image":
             self._pose_live = live
             try:
@@ -340,12 +448,15 @@ class OracleMomentReward(Reward):
             rp, rm = kabsch_rmsd(self.ca_ref, xc[self.ca_pred])
             rec = dict(step=len(self.trace), t=NOISE["t"], s=s, m12=m12.item(), m3=None if m3 is None else m3.item(),
                        rmsd=float(rp), rmsd_mirror=float(rm), space=self.space, dt=step_dt, shift_sigma=getattr(self, "shift_sigma", None),
+                       delta=(None if getattr(self, "delta", None) is None else self.delta.tolist()),
+                       delta_fit=(dict(self.delta_info) if getattr(self, "delta", None) is not None else None),
                        pose_theta=(self.pose_theta.tolist() if getattr(self, "pose_mode", "") == "fit" else None),
                        pose_fit=(dict(self.pose_info) if getattr(self, "pose_mode", "") == "fit" else None),
                        mem=torch.cuda.max_memory_allocated() / 2**30 if torch.cuda.is_available() else None)
             self.trace.append(rec)
             logger.info(f"[OracleMoment] t {rec['t'] or float('nan'):.3g}, s {s:.2f}A, m12 {rec['m12']:.4e}"
-                        + ("" if m3 is None else f", m3 {rec['m3']:.4e}") + f", CA RMSD to x*: proper {rp:.2f}A, mirror {rm:.2f}A"
+                        + ("" if m3 is None else f", m3 {rec['m3']:.4e}")
+                        + ("" if rec["delta"] is None else f", delta {np.round(rec['delta'], 1).tolist()}") + f", CA RMSD to x*: proper {rp:.2f}A, mirror {rm:.2f}A"
                         + _suffix(step_dt, rec["mem"]))
         if self.trace_path:
             with open(self.trace_path, "w") as f:

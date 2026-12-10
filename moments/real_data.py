@@ -27,7 +27,7 @@ import numpy as np
 import torch
 
 from moments.image_data import Accumulator, PolarGrid, model_moments, rel
-from moments.image_moments import ImageLoss
+from moments.image_moments import ImageLoss, ImageMoments
 from moments.ctf2d import CornerPSD, noise_cov_psd
 from moments.simulate import load_xstar
 
@@ -728,73 +728,170 @@ def oracle_pose(a, G, models, data, halves, dev, rel2, rel3, fitted):
         print(f"      {name[:32]:<32} c2 {r2[rel2].mean():+.3f}   c3 {r3[rel3].mean():+.3f}", flush=True)
 
 
-def fit_offset(G, atoms, data, rel2, rel3, keep3, dev, grid=20.0, step=5.0, iters=150):
-    """Centre of the particle relative to the structure's centre of mass, fitted from the data: maximize the mean c2 +
-    c3 correlation over a translation delta. Vhat on the shell nodes is computed once; a shift only multiplies it by
-    exp(2 pi i kappa omega . delta). Coarse grid (c2, shells 1-6) over [-grid, grid]^3, then Adam on c2 + c3."""
-    from moments import image_checks as ic
-    from moments.invariants import form_factors
-    from moments.image_moments import ImageMoments
+class ShiftedMoments:
+    """Image moments of a fixed structure about the point (centre of mass + delta), on the lowest n shells of G, and
+    their mean per-entry correlation with the data over the reproduced entries (c2 pairs rel2, c3 triples rel3 in the
+    nonzero-index blocks keep3). A shift only multiplies Vhat on the S^2 nodes by exp(2 pi i kappa omega . delta), so
+    Vhat is computed once. n < NK gives a coarser level: bandlimit of shell n, lowest min(n, nb3) third-order shells,
+    data sliced to match (in-plane orders q <= L_n of c2). Calls are batched over delta (vmap) without gradients."""
 
-    x = torch.as_tensor(atoms.coord - atoms.coord.mean(0), dtype=torch.float64, device=dev)
-    rho = torch.as_tensor(form_factors(atoms.element, G.kappa, 50.0), dtype=torch.float64, device=dev)
-    om, WYc = ic.s2_quadrature64(G.L)
-    om = torch.as_tensor(om, dtype=torch.float64, device=dev)
-    WYc = torch.as_tensor(WYc, dtype=torch.complex128, device=dev)
-    K = torch.as_tensor(G.kappa, dtype=torch.float64, device=dev)
-    V = []
-    for k in range(len(K)):                                         # Vhat(kappa omega) = sum_n rho_n e^{-2 pi i k.x_n}
-        acc = torch.zeros(om.shape[0], dtype=torch.complex128, device=dev)
-        for i in range(0, len(x), 2048):
-            ph = -2 * np.pi * K[k] * (x[i:i + 2048] @ om.T)
-            acc += (rho[i:i + 2048, k:k + 1] * torch.exp(1j * ph)).sum(0)
-        V.append(acc)
-    V = torch.stack(V)                                              # (NK, nodes)
-    im = ImageMoments(G.kappa, G.r_max, L=G.L, nb3=G.nb3, Q3=G.Q3, dev=dev, dtype=torch.float64)
-    d2 = torch.as_tensor(data["c2"], device=dev)[:, torch.as_tensor(rel2, device=dev)]
-    k3 = torch.as_tensor(keep3, device=dev); r3 = torch.as_tensor(rel3, device=dev)
-    d3 = torch.as_tensor(data["c3"], device=dev)[k3][..., r3]
-    low = torch.as_tensor(np.array([[i < 6 and j < 6 for j in range(len(K))] for i in range(len(K))])[rel2], device=dev)
+    def __init__(self, G, atoms, data, rel2, rel3, keep3, n, dev, dtype=torch.float64):
+        from moments import image_checks as ic
+        from moments.invariants import form_factors
 
-    def corr(delta, third=True):
-        A = (V * torch.exp(2j * np.pi * K[:, None] * (om @ delta))[None].squeeze(0)) @ WYc
-        m = im.moments(A)
-        c2 = m["c2"][:, torch.as_tensor(rel2, device=dev)]
-        r2 = (c2.conj() * d2).real.sum(0) / (c2.abs().pow(2).sum(0) * d2.abs().pow(2).sum(0)).sqrt().clamp_min(1e-300)
-        if not third:
-            return r2[low].mean()
-        c3 = m["c3"][k3][..., r3]
-        r3_ = (c3.conj() * d3).real.sum(0) / (c3.abs().pow(2).sum(0) * d3.abs().pow(2).sum(0)).sqrt().clamp_min(1e-300)
-        return r2.mean(), r3_.mean()
+        NK = len(G.kappa)
+        n, s3 = min(n, NK), min(G.nb3, n)
+        if not np.array_equal(G.shells3[:s3], np.arange(s3)):
+            raise ValueError("coarse levels need the lowest third-order shells (S3STRIDE=0)")
+        self.im = im = ImageMoments(G.kappa[:n], G.r_max, L=G.L if n == NK else None, nb3=s3, Q3=G.Q3, dev=dev, dtype=dtype)
+        om, WYc = ic.s2_quadrature64(im.L)
+        x = torch.as_tensor(atoms.coord - atoms.coord.mean(0), dtype=torch.float64, device=dev)
+        rho = torch.as_tensor(form_factors(atoms.element, G.kappa[:n], 50.0), dtype=torch.float64, device=dev)
+        self.om = torch.as_tensor(om, dtype=torch.float64, device=dev)
+        self.K = torch.as_tensor(G.kappa[:n], dtype=torch.float64, device=dev)
+        V = torch.zeros(n, len(om), dtype=torch.complex128, device=dev)
+        for k in range(n):                                 # Vhat(kappa omega) = sum_n rho_n e^{-2 pi i kappa omega . x_n}
+            for i in range(0, len(x), 2048):
+                V[k] += rho[i:i + 2048, k].to(V.dtype) @ torch.exp(-2j * np.pi * self.K[k] * (x[i:i + 2048] @ self.om.T))
+        self.V, self.WYc = V.to(im.cdt), torch.as_tensor(WYc, dtype=im.cdt, device=dev)
+        T = lambda a: torch.as_tensor(np.asarray(a), device=dev)
+        self.m2, self.m3, self.k3 = T(rel2[:n, :n]), T(rel3[:s3, :s3, :s3]), T(keep3)
+        self.d2 = T(data["c2"][: im.L + 1, :n, :n])[:, self.m2].to(torch.complex128)            # (q, E2)
+        self.d3 = T(data["c3"][..., :s3, :s3, :s3])[self.k3][..., self.m3].to(torch.complex128)  # (blocks, E3)
+        self.n, self.e2, self.e3 = n, int(self.m2.sum()), int(self.m3.sum())
 
-    g = np.arange(-grid, grid + 1e-9, step)
-    best, bd = -9.0, np.zeros(3)
+    @staticmethod
+    def _rho(x, d):
+        x = x.to(torch.complex128)
+        return ((x.conj() * d).real.sum(0) / (x.abs().pow(2).sum(0) * d.abs().pow(2).sum(0)).sqrt().clamp_min(1e-300)).mean()
+
+    def _corr(self, A):
+        m = self.im.moments(A, third=self.e3 > 0)
+        nan = torch.full((), float("nan"), dtype=torch.float64, device=A.device)
+        r2 = self._rho(m["c2"][:, self.m2], self.d2) if self.e2 else nan
+        r3 = self._rho(m["c3"][self.k3][..., self.m3], self.d3) if self.e3 else nan
+        return torch.stack([r2, r3])
+
+    def __call__(self, delta, chunk=16):
+        """delta (B, 3) in A -> (B, 2): mean c2 and c3 correlation (nan where a level has no reproduced entries)."""
+        ph = 2 * np.pi * self.K[None, :, None] * (delta.to(torch.float64) @ self.om.T)[:, None, :]   # (B, n, nodes)
+        A = lambda sl: (self.V[None] * torch.polar(torch.ones_like(ph[sl]), ph[sl]).to(self.V.dtype)) @ self.WYc
+        if torch.is_grad_enabled():
+            return torch.stack([self._corr(A(slice(b, b + 1))[0]) for b in range(len(delta))])
+        return torch.cat([torch.func.vmap(self._corr)(A(slice(b, b + chunk))) for b in range(0, len(delta), chunk)])
+
+
+def offset_score(r, mode="sum"):
+    """Objective of the centre fit from (.., 2) correlations [c2, c3]: their sum (missing terms count 0) or c3 alone."""
+    r = torch.nan_to_num(r, nan=0.0)
+    return r[..., 1] if mode == "c3" else r.sum(-1)
+
+
+def fit_offset(G, atoms, data, rel2, rel3, keep3, dev, radius=30.0, step=2.5, n0=5, n1=8, top=6, iters=30, mode="sum"):
+    """Particle centre relative to the structure's centre of mass, fitted from the data: delta maximizing the c2 + c3
+    correlation (mode sum) or the c3 correlation (mode c3). Coarse to fine: (1) exhaustive grid of spacing `step` over
+    the ball |delta| <= radius on the lowest n0 shells (bandlimit ~ 1 / kappa_n0, c3 included), (2) the `top` local
+    maxima of the grid plus delta = 0, each refined by L-BFGS on the lowest n1 shells and then on the full grid,
+    (3) distinct optima ranked by the full-grid score. Returns (candidates sorted best first: dicts delta, c2, c3,
+    score), (c2, c3) at delta = 0."""
+    L0 = ShiftedMoments(G, atoms, data, rel2, rel3, keep3, n0, dev, torch.float32)
+    lv = [ShiftedMoments(G, atoms, data, rel2, rel3, keep3, n, dev) for n in (n1, len(G.kappa))]
+    g = torch.arange(-radius, radius + 1e-9, step, dtype=torch.float64, device=dev)
+    D = torch.stack(torch.meshgrid(g, g, g, indexing="ij"), -1).reshape(-1, 3)
+    inside = D.norm(dim=1) <= radius + 1e-9
+    S = torch.full((len(D),), -float("inf"), dtype=torch.float64, device=dev)
     with torch.no_grad():
-        for dx in g:
-            for dy in g:
-                for dz in g:
-                    c = float(corr(torch.tensor([dx, dy, dz], dtype=torch.float64, device=dev), third=False))
-                    if c > best: best, bd = c, np.array([dx, dy, dz])
-    delta = torch.tensor(bd, dtype=torch.float64, device=dev, requires_grad=True)
-    opt = torch.optim.Adam([delta], lr=0.5)
-    for _ in range(iters):
-        opt.zero_grad(); r2, r3_ = corr(delta); (-(r2 + r3_)).backward(); opt.step()
+        S[inside] = offset_score(L0(D[inside], chunk=64), mode)
+        C = S.reshape(1, 1, *(len(g),) * 3)
+        peak = (C == torch.nn.functional.max_pool3d(C, 3, 1, 1)).flatten() & inside
+    idx = torch.nonzero(peak).flatten()
+    starts = [D[i] for i in idx[S[idx].argsort(descending=True)][:top]] + [torch.zeros(3, dtype=torch.float64, device=dev)]
+    out = []
+    for d0 in starts:
+        d = d0.clone().requires_grad_(True)
+        for f in lv:
+            opt = torch.optim.LBFGS([d], lr=1, max_iter=iters, line_search_fn="strong_wolfe")
+
+            def closure():
+                opt.zero_grad()
+                loss = -offset_score(f(d[None])[0], mode)
+                loss.backward()
+                return loss
+
+            opt.step(closure)
+        with torch.no_grad():
+            r = lv[-1](d[None].detach())[0]
+        c = dict(delta=d.detach().cpu().numpy(), c2=float(r[0]), c3=float(r[1]), score=float(offset_score(r, mode)),
+                 start=d0.cpu().numpy(), coarse=float(S[(D - d0).norm(dim=1).argmin()]))
+        if all(np.linalg.norm(c["delta"] - o["delta"]) > 1.0 for o in out):
+            out.append(c)
     with torch.no_grad():
-        r2, r3_ = corr(delta); r20, r30 = corr(torch.zeros(3, dtype=torch.float64, device=dev))
-    return delta.detach().cpu().numpy(), float(r2), float(r3_), float(r20), float(r30)
+        r0 = lv[-1](torch.zeros(1, 3, dtype=torch.float64, device=dev))[0]
+    return sorted(out, key=lambda c: -c["score"]), (float(r0[0]), float(r0[1]))
+
+
+def box_offset(map_path, system, atoms):
+    """Box centre of a deposited map relative to x*'s centre of mass (A, x*'s axes): the particle centre of
+    origin-centred data (RELION centres particles on the refinement box). x* (pdb_clean) is the deposited model
+    translated, so the deposited targets/<ID>/<ID>.cif gives the translation (median over matched atoms)."""
+    import biotite.structure.io as bio
+    import mrcfile
+
+    with mrcfile.open(map_path, permissive=True, header_only=True) as m:
+        h = m.header
+        p = np.array([m.voxel_size.x, m.voxel_size.y, m.voxel_size.z], float)
+        if (int(h.mapc), int(h.mapr), int(h.maps)) != (1, 2, 3):
+            print(f"   WARNING: map axis order {(int(h.mapc), int(h.mapr), int(h.maps))} != (1, 2, 3); box centre may be off")
+        N = np.array([h.nx, h.ny, h.nz], float)
+        o = np.array([h.origin.x, h.origin.y, h.origin.z], float)
+        o = o if o.any() else np.array([h.nxstart, h.nystart, h.nzstart], float) * p
+    dep = bio.load_structure(f"targets/{system}/{system}.cif")
+    dep = dep[0] if hasattr(dep, "stack_depth") else dep
+    lut = {(c, int(r), n): x for c, r, n, x in zip(dep.chain_id, dep.res_id, dep.atom_name, dep.coord)}
+    t = np.array([x - lut[k] for k, x in zip(zip(atoms.chain_id, atoms.res_id.astype(int), atoms.atom_name), atoms.coord)
+                  if k in lut])
+    if len(t) < 0.5 * len(atoms):
+        raise SystemExit(f"only {len(t)} of {len(atoms)} x* atoms found in targets/{system}/{system}.cif")
+    shift = np.median(t, 0)
+    return o + (N // 2) * p - (atoms.coord.mean(0) - shift), float(np.abs(t - shift).max())
 
 
 def offset_scan(a, G, models, data, halves, dev, rel2, rel3):
+    import json
+
     keep3 = biasfree_masks(G, a.dmin)[1][:, :, 0, 0, 0]
-    print(f"\n   fitted particle centre (offset delta from each structure's centre of mass; grid +-20 A, then Adam)")
-    print(f"   {'structure':<32} {'delta (A)':>24}  |delta|   c2 / c3 at delta   (at the centre of mass)")
+    print(f"\n   fitted particle centre: delta from each structure's centre of mass (grid {a.offset_step:g} A over "
+          f"|delta| <= {a.offset_radius:g} A on shells 1-5, {a.offset_top} optima refined; score {a.offset_score}). "
+          f"(--center-offset = -delta)")
+    print(f"   {'structure':<32} {'delta (A)':>24}  |delta|   c2 / c3 at delta   (at the centre of mass)   runner-up")
+    res = {}
     for name, at in models:
         if isinstance(at, str):
             continue
         t0 = time.time()
-        d, r2, r3, r20, r30 = fit_offset(G, at, data, rel2, rel3, keep3, dev)
-        print(f"   {name[:32]:<32} {np.array2string(np.round(d, 1)):>24}  {np.linalg.norm(d):5.1f}   "
-              f"{r2:+.3f} / {r3:+.3f}   ({r20:+.3f} / {r30:+.3f})   {time.time() - t0:.0f} s", flush=True)
+        cand, (r20, r30) = fit_offset(G, at, data, rel2, rel3, keep3, dev, a.offset_radius, a.offset_step,
+                                      top=a.offset_top, mode=a.offset_score)
+        b = cand[0]
+        ru = (f"{np.linalg.norm(cand[1]['delta']):.1f} A: {cand[1]['c2']:+.3f} / {cand[1]['c3']:+.3f}"
+              if len(cand) > 1 else "-")
+        print(f"   {name[:32]:<32} {np.array2string(np.round(b['delta'], 1)):>24}  {np.linalg.norm(b['delta']):5.1f}   "
+              f"{b['c2']:+.3f} / {b['c3']:+.3f}   ({r20:+.3f} / {r30:+.3f})   {ru}   {time.time() - t0:.0f} s", flush=True)
+        if name == "x*":
+            for c in cand:
+                print(f"      optimum {np.array2string(np.round(c['delta'], 1)):>22}: c2 {c['c2']:+.3f} c3 {c['c3']:+.3f} "
+                      f"(from grid point {np.round(c['start'], 1)}, coarse score {c['coarse']:+.3f})")
+        res[name] = [float(v) for v in b["delta"]]
+    if a.offset_map:
+        d, err = box_offset(a.offset_map, a.system, models[0][1])
+        f = ShiftedMoments(G, models[0][1], data, rel2, rel3, keep3, len(G.kappa), dev)
+        with torch.no_grad():
+            r = f(torch.as_tensor(d[None], device=dev))[0]
+        print(f"   box centre of {os.path.basename(a.offset_map)} rel. to x*'s centre of mass (true centre for origin-centred "
+              f"data): {np.round(d, 1)} |{np.linalg.norm(d):.1f}| A, c2 / c3 there {float(r[0]):+.3f} / {float(r[1]):+.3f}; "
+              f"|fit - box| = {np.linalg.norm(np.asarray(res.get('x*', d)) - d):.1f} A (x* vs deposited: max dev {err:.1e} A)")
+    if a.offset_json:
+        json.dump(res, open(a.offset_json, "w"), indent=1)
+        print(f"   deltas -> {a.offset_json}")
 
 
 def compare_biasfree(name, data, halves, m, G, dmin, rows):
@@ -1152,6 +1249,12 @@ def main():
                         "centre of mass minus its box centre (printed by --map-center); structures must be in x*'s frame")
     c.add_argument("--fit-offset", action="store_true",
                    help="fit each structure's particle centre (3D offset from its centre of mass) to the data")
+    c.add_argument("--offset-radius", type=float, default=30.0, help="centre fit: search ball radius (A)")
+    c.add_argument("--offset-step", type=float, default=2.5, help="centre fit: coarse grid spacing (A)")
+    c.add_argument("--offset-top", type=int, default=6, help="centre fit: grid optima refined")
+    c.add_argument("--offset-score", choices=("sum", "c3"), default="sum", help="centre fit objective: c2 + c3 or c3")
+    c.add_argument("--offset-json", default=None, help="write the fitted deltas {structure file name: delta}")
+    c.add_argument("--offset-map", default=None, help="deposited map: compare x*'s fitted centre with the box centre")
     c.add_argument("--map-center", choices=("com", "box"), default="com",
                    help="moments of a --model map about its centre of mass or its box centre")
     c.add_argument("--mix-w", type=float, nargs="+", default=[0, 0.05, 0.1, 0.2, 0.3, 0.5, 0.7, 1.0])
