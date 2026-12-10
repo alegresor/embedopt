@@ -36,7 +36,13 @@ groups = []
 for e in ents:
     chains = [ch.name for ch in model if len(ch.get_polymer()) and ch.get_polymer().subchain_id() in e.subchains]
     if not chains: continue
-    full = gemmi.one_letter_code([gemmi.Entity.first_mon(m) for m in e.full_sequence])
+    mons = [gemmi.Entity.first_mon(m) for m in e.full_sequence]
+    _b = gemmi.cif.read(str(Path('targets') / ID / f'{ID}.cif')).sole_block()
+    _mod = {c: q for c, q in _b.find('_pdbx_struct_mod_residue.', ['label_comp_id', 'parent_comp_id'])}
+    _t = lambda n: (lambda r: r.one_letter_code.upper() if r and r.one_letter_code.strip() not in ('', '?') else 'X')(gemmi.find_tabulated_residue(n))
+    par = lambda n: _t(_mod[n]) if n in _mod else _t(n)
+    full = ''.join(c if c != 'X' else par(n) for c, n in zip(gemmi.one_letter_code(mons), mons))   # modified -> parent
+    if full != gemmi.one_letter_code(mons): print(f'entity {e.name}: modified residues -> parent: ' + ', '.join(f'{n}{i + 1}->{full[i]}' for i, n in enumerate(mons) if gemmi.one_letter_code([n]) == 'X'))
     seqs = {c: [r.label_seq for r in model[c].get_polymer()] for c in chains}
     # copies modeled over different ranges (e.g. a protease chain and a peptide of the same entity) become
     # separate sequences; copies with the same range share one (count = number of copies)
