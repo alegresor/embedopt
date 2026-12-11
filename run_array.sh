@@ -26,7 +26,7 @@ summary() {  # SYS
   local S=$1 s
   rmsd() { [ -n "$1" ] && [ -f "$1" ] && python perm_rmsd.py $S "$1" 2>/dev/null | grep -oE ': [0-9.]+ A' | grep -oE '[0-9.]+'; }
   mloss() { [ -f "$1" ] && grep -oE 'map loss after rigid refinement [-0-9.e+]+' "$1" | tail -1 | awk '{print $NF}'; }
-  c3() { grep -h -E "^\s+${S}_s$1\.cif\s" out/delta/${S}_[0-4].log | head -1 | sed -E 's/.*\]\s+[0-9.]+\s+[+-][0-9.]+ \/ ([+-][0-9.]+).*/\1/'; }
+  c3() { grep -h -E "^\s+${S}_s$1\.cif\s+\[" out/delta/${S}_[0-4].log | head -1 | sed -E 's/.*\]\s+[0-9.]+\s+[+-][0-9.]+ \/ ([+-][0-9.]+).*/\1/'; }
   local best=$(for s in "${SEEDS[@]}"; do echo "$(c3 $s) $s"; done | sort -gr | head -1 | awk '{print $2}')
   { echo "$S: CA/P RMSD to x* (A); c3@d = prior's c3 at its fitted centre (* = selected); mloss = final map loss"
     printf "%-5s %7s %8s %9s %9s %10s %10s %9s %9s %10s %10s\n" seed c3@d unguided moments_d moments_c \

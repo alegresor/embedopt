@@ -787,15 +787,20 @@ def offset_score(r, mode="sum"):
     return r[..., 1] if mode == "c3" else r.sum(-1)
 
 
-def fit_offset(G, atoms, data, rel2, rel3, keep3, dev, radius=30.0, step=2.5, n0=5, n1=8, top=6, iters=30, mode="sum"):
+def fit_offset(G, atoms, data, rel2, rel3, keep3, dev, radius=30.0, step=2.5, n0=5, n1=8, top=6, iters=30, mode="sum",
+               starts=None):
     """Particle centre relative to the structure's centre of mass, fitted from the data: delta maximizing the c2 + c3
     correlation (mode sum) or the c3 correlation (mode c3). Coarse to fine: (1) exhaustive grid of spacing `step` over
     the ball |delta| <= radius on the lowest n0 shells (bandlimit ~ 1 / kappa_n0, c3 included), (2) the `top` local
     maxima of the grid plus delta = 0, each refined by L-BFGS on the lowest n1 shells and then on the full grid,
     (3) distinct optima ranked by the full-grid score. Returns (candidates sorted best first: dicts delta, c2, c3,
-    score), (c2, c3) at delta = 0."""
-    L0 = ShiftedMoments(G, atoms, data, rel2, rel3, keep3, n0, dev, torch.float32)
+    score), (c2, c3) at delta = 0. starts (list of (3,) arrays): skip (1), refine only from these (local fit)."""
     lv = [ShiftedMoments(G, atoms, data, rel2, rel3, keep3, n, dev) for n in (n1, len(G.kappa))]
+    if starts is not None:
+        starts = [torch.as_tensor(np.asarray(d, float), dtype=torch.float64, device=dev) for d in starts]
+        S = D = torch.zeros(1, dtype=torch.float64, device=dev)
+        return _refine_offset(lv, starts, S, D, iters, mode, dev, local=True)
+    L0 = ShiftedMoments(G, atoms, data, rel2, rel3, keep3, n0, dev, torch.float32)
     g = torch.arange(-radius, radius + 1e-9, step, dtype=torch.float64, device=dev)
     D = torch.stack(torch.meshgrid(g, g, g, indexing="ij"), -1).reshape(-1, 3)
     inside = D.norm(dim=1) <= radius + 1e-9
@@ -806,6 +811,10 @@ def fit_offset(G, atoms, data, rel2, rel3, keep3, dev, radius=30.0, step=2.5, n0
         peak = (C == torch.nn.functional.max_pool3d(C, 3, 1, 1)).flatten() & inside
     idx = torch.nonzero(peak).flatten()
     starts = [D[i] for i in idx[S[idx].argsort(descending=True)][:top]] + [torch.zeros(3, dtype=torch.float64, device=dev)]
+    return _refine_offset(lv, starts, S, D, iters, mode, dev)
+
+
+def _refine_offset(lv, starts, S, D, iters, mode, dev, local=False):
     out = []
     for d0 in starts:
         d = d0.clone().requires_grad_(True)
@@ -822,7 +831,7 @@ def fit_offset(G, atoms, data, rel2, rel3, keep3, dev, radius=30.0, step=2.5, n0
         with torch.no_grad():
             r = lv[-1](d[None].detach())[0]
         c = dict(delta=d.detach().cpu().numpy(), c2=float(r[0]), c3=float(r[1]), score=float(offset_score(r, mode)),
-                 start=d0.cpu().numpy(), coarse=float(S[(D - d0).norm(dim=1).argmin()]))
+                 start=d0.cpu().numpy(), coarse=float("nan") if local else float(S[(D - d0).norm(dim=1).argmin()]))
         if all(np.linalg.norm(c["delta"] - o["delta"]) > 1.0 for o in out):
             out.append(c)
     with torch.no_grad():
@@ -864,13 +873,25 @@ def offset_scan(a, G, models, data, halves, dev, rel2, rel3):
           f"|delta| <= {a.offset_radius:g} A on shells 1-5, {a.offset_top} optima refined; score {a.offset_score}). "
           f"(--center-offset = -delta)")
     print(f"   {'structure':<32} {'delta (A)':>24}  |delta|   c2 / c3 at delta   (at the centre of mass)   runner-up")
-    res = {}
+    res, tab = {}, (json.load(open(a.offset_init)) if a.offset_init else None)
     for name, at in models:
-        if isinstance(at, str):
+        if isinstance(at, str) or (tab is not None and name == "x*"):
             continue
-        t0 = time.time()
+        t0, starts = time.time(), None
+        if tab is not None:          # local: delta of the seed's reference structure, carried by a CA Kabsch rotation
+            import re
+            import biotite.structure.io as bio
+            ref = a.offset_ref.format(seed=re.search(r"_s(\d+)\.cif$", name).group(1))
+            rs = bio.load_structure(ref)
+            rs = rs[0] if hasattr(rs, "stack_depth") else rs
+            ca = lambda z: z.coord[(z.atom_name == "CA") & (z.element == "C")].astype(float)
+            P, Q = ca(at), ca(rs)
+            P, Q = P - P.mean(0), Q - Q.mean(0)
+            U, _, Vt = np.linalg.svd(P.T @ Q)
+            R = (U @ np.diag([1, 1, np.sign(np.linalg.det(U @ Vt))]) @ Vt).T      # P R^T ~ Q
+            starts = [R.T @ np.asarray(tab[os.path.basename(ref)], float)]
         cand, (r20, r30) = fit_offset(G, at, data, rel2, rel3, keep3, dev, a.offset_radius, a.offset_step,
-                                      top=a.offset_top, mode=a.offset_score)
+                                      top=a.offset_top, mode=a.offset_score, starts=starts)
         b = cand[0]
         ru = (f"{np.linalg.norm(cand[1]['delta']):.1f} A: {cand[1]['c2']:+.3f} / {cand[1]['c3']:+.3f}"
               if len(cand) > 1 else "-")
@@ -1254,6 +1275,9 @@ def main():
     c.add_argument("--offset-top", type=int, default=6, help="centre fit: grid optima refined")
     c.add_argument("--offset-score", choices=("sum", "c3"), default="sum", help="centre fit objective: c2 + c3 or c3")
     c.add_argument("--offset-json", default=None, help="write the fitted deltas {structure file name: delta}")
+    c.add_argument("--offset-init", default=None, help="local centre fit: json of reference deltas (--offset-json); "
+                   "each model <..>_s<seed>.cif starts from its reference's delta (no grid search, x* skipped)")
+    c.add_argument("--offset-ref", default=None, help="reference structure template for --offset-init, e.g. out/sel/13FO_s{seed}.cif")
     c.add_argument("--offset-map", default=None, help="deposited map: compare x*'s fitted centre with the box centre")
     c.add_argument("--map-center", choices=("com", "box"), default="com",
                    help="moments of a --model map about its centre of mass or its box centre")
