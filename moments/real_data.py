@@ -728,6 +728,9 @@ def oracle_pose(a, G, models, data, halves, dev, rel2, rel3, fitted):
         print(f"      {name[:32]:<32} c2 {r2[rel2].mean():+.3f}   c3 {r3[rel3].mean():+.3f}", flush=True)
 
 
+_SM_CACHE = {}
+
+
 class ShiftedMoments:
     """Image moments of a fixed structure about the point (centre of mass + delta), on the lowest n shells of G, and
     their mean per-entry correlation with the data over the reproduced entries (c2 pairs rel2, c3 triples rel3 in the
@@ -743,8 +746,12 @@ class ShiftedMoments:
         n, s3 = min(n, NK), min(G.nb3, n)
         if not np.array_equal(G.shells3[:s3], np.arange(s3)):
             raise ValueError("coarse levels need the lowest third-order shells (S3STRIDE=0)")
-        self.im = im = ImageMoments(G.kappa[:n], G.r_max, L=G.L if n == NK else None, nb3=s3, Q3=G.Q3, dev=dev, dtype=dtype)
-        om, WYc = ic.s2_quadrature64(im.L)
+        key = (id(G), n, dtype, str(dev))          # the grid's quadrature (O(L^4.5) to build) is shared by all structures
+        if key not in _SM_CACHE:
+            im = ImageMoments(G.kappa[:n], G.r_max, L=G.L if n == NK else None, nb3=s3, Q3=G.Q3, dev=dev, dtype=dtype)
+            _SM_CACHE[key] = (im, *ic.s2_quadrature64(im.L))
+        self.im, om, WYc = _SM_CACHE[key]
+        im = self.im
         x = torch.as_tensor(atoms.coord - atoms.coord.mean(0), dtype=torch.float64, device=dev)
         rho = torch.as_tensor(form_factors(atoms.element, G.kappa[:n], 50.0), dtype=torch.float64, device=dev)
         self.om = torch.as_tensor(om, dtype=torch.float64, device=dev)
@@ -754,7 +761,7 @@ class ShiftedMoments:
             for i in range(0, len(x), 2048):
                 V[k] += rho[i:i + 2048, k].to(V.dtype) @ torch.exp(-2j * np.pi * self.K[k] * (x[i:i + 2048] @ self.om.T))
         self.V, self.WYc = V.to(im.cdt), torch.as_tensor(WYc, dtype=im.cdt, device=dev)
-        T = lambda a: torch.as_tensor(np.asarray(a), device=dev)
+        T = lambda a: torch.as_tensor(np.array(a), device=dev)
         self.m2, self.m3, self.k3 = T(rel2[:n, :n]), T(rel3[:s3, :s3, :s3]), T(keep3)
         self.d2 = T(data["c2"][: im.L + 1, :n, :n])[:, self.m2].to(torch.complex128)            # (q, E2)
         self.d3 = T(data["c3"][..., :s3, :s3, :s3])[self.k3][..., self.m3].to(torch.complex128)  # (blocks, E3)
@@ -795,11 +802,12 @@ def fit_offset(G, atoms, data, rel2, rel3, keep3, dev, radius=30.0, step=2.5, n0
     maxima of the grid plus delta = 0, each refined by L-BFGS on the lowest n1 shells and then on the full grid,
     (3) distinct optima ranked by the full-grid score. Returns (candidates sorted best first: dicts delta, c2, c3,
     score), (c2, c3) at delta = 0. starts (list of (3,) arrays): skip (1), refine only from these (local fit)."""
-    lv = [ShiftedMoments(G, atoms, data, rel2, rel3, keep3, n, dev) for n in (n1, len(G.kappa))]
-    if starts is not None:
+    if starts is not None:           # local: full grid only, single precision, few steps (starts are near optima)
+        lv = [ShiftedMoments(G, atoms, data, rel2, rel3, keep3, len(G.kappa), dev, torch.float32)]
         starts = [torch.as_tensor(np.asarray(d, float), dtype=torch.float64, device=dev) for d in starts]
         S = D = torch.zeros(1, dtype=torch.float64, device=dev)
-        return _refine_offset(lv, starts, S, D, iters, mode, dev, local=True)
+        return _refine_offset(lv, starts, S, D, min(iters, 8), mode, dev, local=True)
+    lv = [ShiftedMoments(G, atoms, data, rel2, rel3, keep3, n, dev) for n in (n1, len(G.kappa))]
     L0 = ShiftedMoments(G, atoms, data, rel2, rel3, keep3, n0, dev, torch.float32)
     g = torch.arange(-radius, radius + 1e-9, step, dtype=torch.float64, device=dev)
     D = torch.stack(torch.meshgrid(g, g, g, indexing="ij"), -1).reshape(-1, 3)
