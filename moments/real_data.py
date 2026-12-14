@@ -898,6 +898,17 @@ def offset_scan(a, G, models, data, halves, dev, rel2, rel3):
             U, _, Vt = np.linalg.svd(P.T @ Q)
             R = (U @ np.diag([1, 1, np.sign(np.linalg.det(U @ Vt))]) @ Vt).T      # P R^T ~ Q
             starts = [R.T @ np.asarray(tab[os.path.basename(ref)], float)]
+            if a.offset_pool:        # also every other reference's delta, carried the same way (consensus starts)
+                for k, v in tab.items():
+                    m = re.search(r"_s(\d+)\.cif$", k)
+                    if not m or k == os.path.basename(ref):
+                        continue
+                    r2 = bio.load_structure(a.offset_ref.format(seed=m.group(1)))
+                    r2 = r2[0] if hasattr(r2, "stack_depth") else r2
+                    Q2 = ca(r2); Q2 = Q2 - Q2.mean(0)
+                    U, _, Vt = np.linalg.svd(P.T @ Q2)
+                    R2 = (U @ np.diag([1, 1, np.sign(np.linalg.det(U @ Vt))]) @ Vt).T
+                    starts.append(R2.T @ np.asarray(v, float))
         cand, (r20, r30) = fit_offset(G, at, data, rel2, rel3, keep3, dev, a.offset_radius, a.offset_step,
                                       top=a.offset_top, mode=a.offset_score, starts=starts)
         b = cand[0]
@@ -1285,6 +1296,7 @@ def main():
     c.add_argument("--offset-json", default=None, help="write the fitted deltas {structure file name: delta}")
     c.add_argument("--offset-init", default=None, help="local centre fit: json of reference deltas (--offset-json); "
                    "each model <..>_s<seed>.cif starts from its reference's delta (no grid search, x* skipped)")
+    c.add_argument("--offset-pool", action="store_true", help="--offset-init: start from every reference's delta (consensus)")
     c.add_argument("--offset-ref", default=None, help="reference structure template for --offset-init, e.g. out/sel/13FO_s{seed}.cif")
     c.add_argument("--offset-map", default=None, help="deposited map: compare x*'s fitted centre with the box centre")
     c.add_argument("--map-center", choices=("com", "box"), default="com",

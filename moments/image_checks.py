@@ -27,6 +27,7 @@ Usage: python -m moments.image_checks --systems 8AHU_A 8K9Z_A 8H1I_A [--nmax 100
 """
 
 import argparse
+import functools
 import json
 import os
 import time
@@ -104,6 +105,7 @@ def lm_index(L):
     return ls, ms
 
 
+@functools.lru_cache(maxsize=8)       # O(L^4.5) to build; reused by every model scored on one grid (read-only)
 def s2_quadrature64(L):
     """Gauss-Legendre x trapezoid nodes on S^2, exact for degree <= 2L+1; returns omega, w * conj(Y) (float64)."""
     ct, wt = leggauss(L + 1)
@@ -112,7 +114,9 @@ def s2_quadrature64(L):
     w = (wt[:, None] * np.full(len(ph), 2 * np.pi / len(ph))).ravel()
     omega = np.stack([np.sin(T) * np.cos(P), np.sin(T) * np.sin(P), np.cos(T)], 1)
     ls, ms = lm_index(L)
-    return omega, w[:, None] * sph_harm(ls[None], ms[None], T[:, None], P[:, None]).conj()
+    WYc = w[:, None] * sph_harm(ls[None], ms[None], T[:, None], P[:, None]).conj()
+    omega.setflags(write=False); WYc.setflags(write=False)
+    return omega, WYc
 
 
 def coefficients64(x, rho, kappa, omega, WYc):
