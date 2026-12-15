@@ -80,6 +80,22 @@ def rigid_fit(loss_fn, x, R, T, steps, rot_step=np.deg2rad(1.0), trans_step=0.5)
         return so3_exp(w) @ R, T + tau, best
 
 
+def _safe_common_ca(p1, p2):
+    """EmbedOpt's get_common_ca_ind aligns the concatenated sequences and looks residues up by sequence position, which
+    fails (None indices -> IndexError) when a chain without CA atoms (RNA/DNA) precedes protein chains. On failure,
+    return all CA atoms of each structure in order (ions named CA excluded); _check_ca_mapping then keeps this identity
+    correspondence when both structures have the same residues, as for a docked copy of the prediction."""
+    try:
+        return _structure.get_common_ca_ind(p1, p2)
+    except (IndexError, AssertionError, TypeError):
+        f = lambda p: [i for i, n in enumerate(p.cra_name) if n.split("-")[-1] == "CA" and n.split("-")[2] != "CA"]
+        print("[MapReward CA mapping] sequence alignment failed; falling back to all CA atoms in order", flush=True)
+        return f(p1), f(p2)
+
+
+_map.get_common_ca_ind = _safe_common_ca
+
+
 class SeededMapReward(_MapReward):
     def __init__(self, *args, output_dir=None, **kwargs):
         seed = re.search(r"seed_(\d+)", output_dir or "")
