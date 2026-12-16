@@ -61,16 +61,49 @@ def s2_quadrature(L, dev):
             torch.as_tensor(Y, device=dev))
 
 
-def atom_keys(a):
+CODE = {**{n: c for n, c in zip("ALA ARG ASN ASP CYS GLN GLU GLY HIS ILE LEU LYS MET PHE PRO SER THR TRP TYR VAL".split(),
+                                "ARNDCQEGHILKMFPSTWYV")},
+        **{n: n[-1] for n in ("DA", "DC", "DG", "DT", "DU")}, **{n: n for n in "ACGU"}}
+
+
+def seq_align(s1, s2):
+    """Indices (i in s1, j in s2) of the residues matched by a global alignment (identities only; match 1, gap -0.5)."""
+    n, m = len(s1), len(s2)
+    D = np.zeros((n + 1, m + 1)); B = np.zeros((n + 1, m + 1), np.int8)
+    D[0, 1:] = -0.5 * np.arange(1, m + 1); D[1:, 0] = -0.5 * np.arange(1, n + 1); B[0, 1:], B[1:, 0] = 2, 1
+    eq = np.array(list(s1))[:, None] == np.array(list(s2))[None, :] if n and m else np.zeros((n, m), bool)
+    for i in range(1, n + 1):
+        for j in range(1, m + 1):
+            v = (D[i - 1, j - 1] + eq[i - 1, j - 1], D[i - 1, j] - 0.5, D[i, j - 1] - 0.5)
+            B[i, j] = int(np.argmax(v)); D[i, j] = v[B[i, j]]
+    out, i, j = [], n, m
+    while i > 0 and j > 0:
+        b = B[i, j]
+        if b == 0:
+            i, j = i - 1, j - 1
+            if eq[i, j]:
+                out.append((i, j))
+        elif b == 1:
+            i -= 1
+        else:
+            j -= 1
+    return out[::-1]
+
+
+def atom_keys(a, resmap=None):
     """Polymer atoms 'p<chain ordinal>:<res_id - first res_id>:<atom name>' (robust to unmodeled loops), ligand atoms
-    'l<res name>#<instance>:<atom name>'."""
+    'l<res name>#<instance>:<atom name>'. resmap {(chain ordinal, res_id): res_id in the other structure} renumbers the
+    polymer residues, which is how match_atoms carries a per-chain sequence alignment into the keys."""
     poly = bs.filter_amino_acids(a) | bs.filter_nucleotides(a)
     keys = [None] * len(a)
     for ci, c in enumerate(dict.fromkeys(a.chain_id[poly])):
         m = np.flatnonzero(poly & (a.chain_id == c))
         r0 = a.res_id[m].min()
         for i in m:
-            keys[i] = f"p{ci}:{a.res_id[i] - r0}:{a.atom_name[i]}"
+            if resmap is None:
+                keys[i] = f"p{ci}:{a.res_id[i] - r0}:{a.atom_name[i]}"
+            elif (ci, int(a.res_id[i])) in resmap:
+                keys[i] = f"p{ci}:{resmap[ci, int(a.res_id[i])]}:{a.atom_name[i]}"
     count, seen = {}, {}
     for i in np.flatnonzero(~poly):
         rk = (a.chain_id[i], a.res_id[i], a.res_name[i])
@@ -81,11 +114,41 @@ def atom_keys(a):
     return keys
 
 
-def match_atoms(ref, pred):
-    """Boolean mask over pred atoms kept, and the matching indices into ref (same order). Hydrogens dropped."""
-    ref_idx = {k: i for i, k in enumerate(atom_keys(ref)) if ref.element[i] != "H"}
-    keys = atom_keys(pred)
+def _chain_residues(a):
+    """[(chain ordinal, [res_id, ...], sequence)] over the polymer chains, in chain order, residues sorted by res_id."""
+    poly = bs.filter_amino_acids(a) | bs.filter_nucleotides(a)
+    out = []
+    for ci, c in enumerate(dict.fromkeys(a.chain_id[poly])):
+        m = np.flatnonzero(poly & (a.chain_id == c))
+        r = sorted({int(x) for x in a.res_id[m]})
+        name = {int(a.res_id[i]): a.res_name[i] for i in m}
+        out.append((ci, r, "".join(CODE.get(name[x], "X") for x in r)))
+    return out
+
+
+def match_atoms(ref, pred, verbose=True):
+    """Boolean mask over pred atoms kept, and the matching indices into ref (same order). Hydrogens dropped.
+
+    Polymer residues are paired chain by chain (in chain order) by a sequence alignment, so a reference with
+    unmodeled residues inside a chain still matches the right atoms. Numbering residues from each chain's first
+    modeled one, as before, shifts every atom of a chain whose reference is missing its first residues: on 8A93,
+    whose deposited RecR copies are modeled over 13 to 90 of 164 residues, that mismatched three chains entirely.
+    For chains with identical sequences the two agree."""
+    R, P = _chain_residues(ref), _chain_residues(pred)
+    rmap, pmap, aligned = {}, {}, False
+    for (ci, rr, rs), (_, pr, ps) in zip(R, P):
+        if rs == ps:
+            rmap.update({(ci, r): k for k, r in enumerate(rr)}); pmap.update({(ci, r): k for k, r in enumerate(pr)})
+            continue
+        aligned = True
+        for i, j in seq_align(rs, ps):
+            rmap[ci, rr[i]] = i; pmap[ci, pr[j]] = i
+    ref_keys, keys = atom_keys(ref, rmap), atom_keys(pred, pmap)
+    ref_idx = {k: i for i, k in enumerate(ref_keys) if k is not None and ref.element[i] != "H"}
     keep = np.array([k in ref_idx and e != "H" for k, e in zip(keys, pred.element)])
+    if verbose:
+        print(f"[match_atoms] {int(keep.sum())} of {len(pred)} predicted atoms matched to {len(ref_idx)} reference "
+              f"atoms" + (" (per-chain sequence alignment)" if aligned else ""), flush=True)
     return keep, np.array([ref_idx[k] for k, m in zip(keys, keep) if m])
 
 
