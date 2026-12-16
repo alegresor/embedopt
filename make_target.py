@@ -20,6 +20,12 @@ import numpy as np
 ID = sys.argv[1]
 KEEP_LIG = "--keep-ligands" in sys.argv[2:]   # keep cofactors (non-polymer, non-water) in x* and add them to the JSON
 GAPS = "--allow-gaps" in sys.argv[2:]          # keep internal unmodeled loops (x* lacks them; Protenix gets the full range)
+MERGE = "--merge-copies" in sys.argv[2:]      # one sequence per entity (the union of its copies' modeled ranges,
+# count = number of copies), instead of one per distinct modeled range. Copies of one protein that are modeled over
+# different ranges (a well-ordered copy and a partly disordered one) are the same molecule, and splitting them asks
+# Protenix to fold truncated fragments with nothing to anchor them: on 8A93 the 13- and 44-residue pieces of RecR come
+# out perfectly folded but 25-35 A out of place. Leave it off where the copies really are different molecules (a
+# protease and a peptide of its own sequence).
 gaps_seen = []
 B = Path("examples/synthetic_map_benchmark").resolve()
 PAD = 10.0
@@ -36,19 +42,15 @@ groups = []
 for e in ents:
     chains = [ch.name for ch in model if len(ch.get_polymer()) and ch.get_polymer().subchain_id() in e.subchains]
     if not chains: continue
-    mons = [gemmi.Entity.first_mon(m) for m in e.full_sequence]
-    _b = gemmi.cif.read(str(Path('targets') / ID / f'{ID}.cif')).sole_block()
-    _mod = {c: q for c, q in _b.find('_pdbx_struct_mod_residue.', ['label_comp_id', 'parent_comp_id'])}
-    _t = lambda n: (lambda r: r.one_letter_code.upper() if r and r.one_letter_code.strip() not in ('', '?') else 'X')(gemmi.find_tabulated_residue(n))
-    par = lambda n: _t(_mod[n]) if n in _mod else _t(n)
-    full = ''.join(c if c != 'X' else par(n) for c, n in zip(gemmi.one_letter_code(mons), mons))   # modified -> parent
-    if full != gemmi.one_letter_code(mons): print(f'entity {e.name}: modified residues -> parent: ' + ', '.join(f'{n}{i + 1}->{full[i]}' for i, n in enumerate(mons) if gemmi.one_letter_code([n]) == 'X'))
+    full = gemmi.one_letter_code([gemmi.Entity.first_mon(m) for m in e.full_sequence])
     seqs = {c: [r.label_seq for r in model[c].get_polymer()] for c in chains}
     # copies modeled over different ranges (e.g. a protease chain and a peptide of the same entity) become
     # separate sequences; copies with the same range share one (count = number of copies)
     byrange = {}
     for c in chains:
         byrange.setdefault((min(seqs[c]), max(seqs[c])), []).append(c)
+    if MERGE and len(byrange) > 1:
+        byrange = {(min(lo for lo, _ in byrange), max(hi for _, hi in byrange)): [c for cs in byrange.values() for c in cs]}
     if len(byrange) > 1:
         # merge ranges that nearly coincide (termini differing by a few residues) by intersecting them
         merged = []
