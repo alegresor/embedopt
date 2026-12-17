@@ -9,7 +9,8 @@
 # Usage: nohup bash run_proc.sh "3 4 5 6 7" 13FN 13FO 9I8V 8A8J > out/proc/run.log 2>&1 &
 set -u
 export LAYERNORM_TYPE=torch_layernorm PYTHONUNBUFFERED=1
-declare -A DK=([13FN]=13544 [13FO]=13543 [9I8V]=13358 [8A8J]=13465_RecF [8A93]=13465_RecFR)
+declare -A DK=([13FN]=13544 [13FO]=13543 [9I8V]=13358 [8A8J]=13465_RecF [8A93]=13465_RecFR \
+               [8AHU_A]=8AHU_A_sim [8K9Z_A]=8K9Z_A_sim [8H1I_A]=8H1I_A_sim)   # simulated targets
 G=($1); NG=${#G[@]}; shift; TARGETS=("$@")
 SEEDS=($(seq 401 420)); P=out/proc; mkdir -p $P/res
 MAP_SIGMA=${MAP_SIGMA:-45}   # map-restart sigma; 45 beats 30 on 8A8J (a rigid DNA duplex has to reorient)

@@ -125,6 +125,9 @@ def main():
     ap.add_argument("--def-max", type=float, default=20000.0)
     ap.add_argument("--ndef", type=int, default=7)
     ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--offset", default=None, help="dx,dy,dz (A): put the particle centre (the box centre, "
+                    "which is where centred data sits) at the structure's centre of mass plus this vector, "
+                    "i.e. simulate an off-centre particle with a known delta")
     ap.add_argument("--batch", type=int, default=1024)
     a = ap.parse_args()
     os.makedirs(a.out, exist_ok=True)
@@ -132,6 +135,8 @@ def main():
     atoms = load_xstar(a.system)
     cen = atoms.coord.astype(np.float64).mean(0)
     q = atoms.coord.astype(np.float64) - cen
+    d = np.array([float(v) for v in a.offset.split(",")], float) if a.offset else np.zeros(3)
+    q = q - d                 # centre of mass at -delta from the box centre, so the fitted delta should return d
     rmax = np.linalg.norm(q, axis=1).max()
     if rmax > 0.45 * a.L * a.pixel:
         raise ValueError(f"particle radius {rmax:.0f} A does not fit a {a.L} x {a.pixel} A box")
@@ -151,11 +156,13 @@ def main():
     ps = signal_power(vol, a.pixel, defoci)
     nv = 0.0 if not np.isfinite(a.snr) else ps / a.snr
     meta = dict(system=a.system, snr=a.snr, n=a.n, L=a.L, pixel=a.pixel, defoci=defoci.tolist(), seed=a.seed,
+                offset=d.tolist(),
                 signal_power=ps, noise_var=nv, centroid=cen.tolist(), particle_radius=float(rmax), B=B_FACTOR,
                 voltage=300, Cs=2.7, alpha=0.1)
     json.dump(meta, open(f"{a.out}/sim.json", "w"), indent=1)
     print(f"{a.system}: volume {a.L}^3 at {a.pixel} A ({time.time() - t0:.0f}s), radius {rmax:.1f} A, "
-          f"signal power {ps:.3e}, SNR {a.snr:g} -> noise var {nv:.3e}")
+          f"signal power {ps:.3e}, SNR {a.snr:g} -> noise var {nv:.3e}"
+          + ("" if not a.offset else f", particle centre at COM + {np.round(d, 1).tolist()} A"))
     if a.n > 0:
         sim = make_sim(vol, a.pixel, a.n, defoci, a.seed, nv)
         cwd = os.getcwd()
