@@ -12,6 +12,8 @@ export LAYERNORM_TYPE=torch_layernorm PYTHONUNBUFFERED=1
 declare -A DK=([13FN]=13544 [13FO]=13543 [9I8V]=13358 [8A8J]=13465_RecF [8A93]=13465_RecFR)
 G=($1); NG=${#G[@]}; shift; TARGETS=("$@")
 SEEDS=($(seq 401 420)); P=out/proc; mkdir -p $P/res
+MAP_SIGMA=${MAP_SIGMA:-45}   # map-restart sigma; 45 beats 30 on 8A8J (a rigid DNA duplex has to reorient)
+                             # and is within the seed spread on 13FN, 13FO, 9I8V
 pred() { ls $1/*/seed_$2/predictions/*_sample_0.cif 2>/dev/null | head -1; }
 chain_of() { local f; for f in $P/$1_chainh_g*.txt; do grep -qw "$2" <(tr , ' ' < $f) && awk '{print $2}' $f; done; }
 data() { echo "--data out/real/${DK[$1]}_origins_mask.npz --alpha-from out/real/${DK[$1]}_origins.npz --system $1 --dmin 4"; }
@@ -50,10 +52,10 @@ for S in "${TARGETS[@]}"; do
           [ -f $D/dock.json ] || python -m moments.dock dock --map $M --model $x --n-coarse 5000 --out $D > $D.log 2>&1
           python -m moments.dock crop --dir $D > /dev/null 2>&1; done
         [ -n "$(pred out/$S/map_dep_lr0.2_pmap_s$s $s)" ] || MAP_FRAME=fit make run SYSTEM=$S METHOD=map LR=0.2 SEEDS=$s \
-            MAP=$P/${S}_dock_prior_s$s/map_crop.mrc MAPREF=$P/${S}_dock_prior_s$s/docked.pdb MTAG=_dep TAG=_pmap_s$s SIGMA0=30 \
+            MAP=$P/${S}_dock_prior_s$s/map_crop.mrc MAPREF=$P/${S}_dock_prior_s$s/docked.pdb MTAG=_dep TAG=_pmap_s$s SIGMA0=$MAP_SIGMA \
             INIT=out/sel/${S}_s$s.cif > $P/${S}_pmap0.2_s$s.log 2>&1
         MAP_FRAME=fit make run SYSTEM=$S METHOD=map LR=0.2 SEEDS=$s MAP=$P/${S}_dock_msh_s$s/map_crop.mrc \
-            MAPREF=$P/${S}_dock_msh_s$s/docked.pdb MTAG=_dep TAG=_mhybrid_s$s SIGMA0=30 INIT="$m" > $P/${S}_mhyb0.2_s$s.log 2>&1
+            MAPREF=$P/${S}_dock_msh_s$s/docked.pdb MTAG=_dep TAG=_mhybrid_s$s SIGMA0=$MAP_SIGMA INIT="$m" > $P/${S}_mhyb0.2_s$s.log 2>&1
       done ) &
   done; wait; echo "== $S map arms done $(date)"
 done
