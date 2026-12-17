@@ -13,25 +13,35 @@ declare -A DK=([13FN]=13544 [13FO]=13543 [9I8V]=13358 [8A8J]=13465_RecF [8A93]=1
                [8AHU_A]=8AHU_A_sim [8K9Z_A]=8K9Z_A_sim [8H1I_A]=8H1I_A_sim)   # simulated targets
 G=($1); NG=${#G[@]}; shift; TARGETS=("$@")
 SEEDS=($(seq 401 420)); P=out/proc; mkdir -p $P/res
+NIMG=${NIMG:-100000}
 MAP_SIGMA=${MAP_SIGMA:-45}   # map-restart sigma; 45 beats 30 on 8A8J (a rigid DNA duplex has to reorient)
                              # and is within the seed spread on 13FN, 13FO, 9I8V
 pred() { ls $1/*/seed_$2/predictions/*_sample_0.cif 2>/dev/null | head -1; }
 chain_of() { local f; for f in $P/$1_chainh_g*.txt; do grep -qw "$2" <(tr , ' ' < $f) && awk '{print $2}' $f; done; }
-data() { echo "--data out/real/${DK[$1]}_origins_mask.npz --alpha-from out/real/${DK[$1]}_origins.npz --system $1 --dmin 4"; }
+declare -A SIMT=([8AHU_A]=1 [8K9Z_A]=1 [8H1I_A]=1)      # simulated: one packed file, no alpha (already debiased)
+data() { if [ -n "${SIMT[$1]:-}" ]; then echo "--data out/real/$1_sim.npz --system $1 --dmin 4"
+         else echo "--data out/real/${DK[$1]}_origins_mask.npz --alpha-from out/real/${DK[$1]}_origins.npz --system $1 --dmin 4"; fi; }
+guide_data() { if [ -n "${SIMT[$1]:-}" ]; then echo out/oracle/$1/moments_N$NIMG.npz   # half 0: the guidance stack
+               else echo out/real/${DK[$1]}_origins_mask_h0_corr.npz; fi; }
 group() { local g=$1 i s=""; for i in $(seq $g $NG $((${#SEEDS[@]} - 1))); do s="$s${SEEDS[$i]},"; done; echo ${s%,}; }
 
 miss=0
 for S in "${TARGETS[@]}"; do
-  for f in out/real/${DK[$S]}_origins_mask.npz out/real/${DK[$S]}_origins.npz out/delta/$S.json maps/$S.map.gz \
+  pf="out/real/${DK[$S]}_origins_mask.npz out/real/${DK[$S]}_origins.npz"
+  [ -n "${SIMT[$S]:-}" ] && pf="out/real/${S}_sim.npz out/oracle/$S/moments_N$NIMG.npz"
+  for f in $pf out/delta/$S.json maps/$S.map.gz \
            examples/synthetic_map_benchmark/pdb_clean/$S.pdb $(for s in "${SEEDS[@]}"; do echo out/sel/${S}_s$s.cif; done); do
     [ -e $f ] || { echo "MISSING $f"; miss=1; }; done; done
 [ $miss = 1 ] && { echo "== preflight failed"; exit 1; }
 
 for S in "${TARGETS[@]}"; do
   M=maps/$S.mrc; [ -f $M ] || gunzip -c maps/$S.map.gz > $M
-  H0=out/real/${DK[$S]}_origins_mask_h0_corr.npz
-  [ -f $H0 ] || CUDA_VISIBLE_DEVICES=${G[0]} python -m moments.real_data export $(data $S) --use-half 0 --out $H0 > $P/${S}_export_h0.log 2>&1 \
-    || { echo "== $S export failed"; continue; }
+  H0=$(guide_data $S)
+  if [ -z "${SIMT[$S]:-}" ] && [ ! -f $H0 ]; then
+    CUDA_VISIBLE_DEVICES=${G[0]} python -m moments.real_data export $(data $S) --use-half 0 --out $H0 > $P/${S}_export_h0.log 2>&1 \
+      || { echo "== $S export failed"; continue; }
+  fi
+  [ -f $H0 ] || { echo "== $S: missing guidance data $H0"; continue; }
   # ---- 2. msh chain (half 0)
   for g in $(seq 0 $((NG - 1))); do
     ( export CUDA_VISIBLE_DEVICES=${G[$g]}; SS=$(group $g); t=_h$g
