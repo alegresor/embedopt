@@ -22,8 +22,8 @@ mkdir -p $B
 [ $SMOKE = 1 ] && { NU=${NU_SMOKE:-2}; NGS=${NGS_SMOKE:-2}; }
 
 declare -A DK=([13FN]=13544 [13FO]=13543 [9I8V]=13358 [8A8J]=13465_RecF [8A93]=13465_RecFR \
-               [8AHU_A]=8AHU_A_sim [8K9Z_A]=8K9Z_A_sim [8H1I_A]=8H1I_A_sim)
-declare -A SIMT=([8AHU_A]=1 [8K9Z_A]=1 [8H1I_A]=1)
+               [8AHU_A]=8AHU_A_sim [8K9Z_A]=8K9Z_A_sim [8H1I_A]=8H1I_A_sim [23VW]=23VW_sim)
+declare -A SIMT=([8AHU_A]=1 [8K9Z_A]=1 [8H1I_A]=1 [23VW]=1)
 data() { if [ -n "${SIMT[$1]:-}" ]; then echo "--data out/real/$1_sim.npz --system $1 --dmin 4"
          else echo "--data out/real/${DK[$1]}_origins_mask.npz --alpha-from out/real/${DK[$1]}_origins.npz --system $1 --dmin 4"; fi; }
 guide_data() { if [ -n "${SIMT[$1]:-}" ]; then echo out/oracle/$1/moments_N$NIMG.npz

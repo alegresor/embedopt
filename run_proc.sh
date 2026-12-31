@@ -10,7 +10,7 @@
 set -u
 export LAYERNORM_TYPE=torch_layernorm PYTHONUNBUFFERED=1
 declare -A DK=([13FN]=13544 [13FO]=13543 [9I8V]=13358 [8A8J]=13465_RecF [8A93]=13465_RecFR \
-               [8AHU_A]=8AHU_A_sim [8K9Z_A]=8K9Z_A_sim [8H1I_A]=8H1I_A_sim)   # simulated targets
+               [8AHU_A]=8AHU_A_sim [8K9Z_A]=8K9Z_A_sim [8H1I_A]=8H1I_A_sim [23VW]=23VW_sim)   # simulated targets
 G=($1); NG=${#G[@]}; shift; TARGETS=("$@")
 SEEDS=($(seq 401 420)); P=out/proc; mkdir -p $P/res
 NIMG=${NIMG:-100000}
@@ -18,7 +18,7 @@ MAP_SIGMA=${MAP_SIGMA:-45}   # map-restart sigma; 45 beats 30 on 8A8J (a rigid D
                              # and is within the seed spread on 13FN, 13FO, 9I8V
 pred() { ls $1/*/seed_$2/predictions/*_sample_0.cif 2>/dev/null | head -1; }
 chain_of() { local f; for f in $P/$1_chainh_g*.txt; do grep -qw "$2" <(tr , ' ' < $f) && awk '{print $2}' $f; done; }
-declare -A SIMT=([8AHU_A]=1 [8K9Z_A]=1 [8H1I_A]=1)      # simulated: one packed file, no alpha (already debiased)
+declare -A SIMT=([8AHU_A]=1 [8K9Z_A]=1 [8H1I_A]=1 [23VW]=1)      # simulated: one packed file, no alpha (already debiased)
 data() { if [ -n "${SIMT[$1]:-}" ]; then echo "--data out/real/$1_sim.npz --system $1 --dmin 4"
          else echo "--data out/real/${DK[$1]}_origins_mask.npz --alpha-from out/real/${DK[$1]}_origins.npz --system $1 --dmin 4"; fi; }
 guide_data() { if [ -n "${SIMT[$1]:-}" ]; then echo out/oracle/$1/moments_N$NIMG.npz   # half 0: the guidance stack
